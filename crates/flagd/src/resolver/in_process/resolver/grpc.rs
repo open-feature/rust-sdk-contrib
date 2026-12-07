@@ -211,14 +211,18 @@ impl InProcessResolver {
 
         let flag_metadata = resolve_metadata(&query_result.flag_set_metadata, &flag.metadata);
 
-        let (variant, reason) = if flag.get_targeting() == "{}" {
+        let (variant, reason) = if !flag.has_targeting() {
             (flag.default_variant, open_feature::EvaluationReason::Static)
         } else {
-            match self
-                .operator
-                .apply(flag_key, &flag.get_targeting(), &enriched_context)
-                .map_err(targeting_evaluation_error)?
-            {
+            let result = match &flag.compiled_targeting {
+                Some(compiled) => self
+                    .operator
+                    .evaluate(flag_key, compiled, &enriched_context),
+                None => self
+                    .operator
+                    .apply(flag_key, &flag.get_targeting(), &enriched_context),
+            };
+            match result.map_err(targeting_evaluation_error)? {
                 Some(variant) => (variant, open_feature::EvaluationReason::TargetingMatch),
                 None => (
                     flag.default_variant,

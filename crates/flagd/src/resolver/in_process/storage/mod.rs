@@ -293,6 +293,7 @@ mod tests {
             },
             targeting: None,
             metadata: HashMap::new(),
+            compiled_targeting: None,
         }
     }
 

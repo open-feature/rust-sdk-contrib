@@ -107,3 +107,65 @@ fn parse_string_only_transposes_refs_in_targeting_rules() {
         })
     );
 }
+
+#[test]
+fn parse_string_compiles_targeting_upfront() {
+    let config = r#"{
+        "$evaluators": {
+            "emailSuffix": { "ends_with": [{ "var": "email" }, "@example.com"] }
+        },
+        "flags": {
+            "targeted": {
+                "state": "ENABLED",
+                "variants": { "on": true, "off": false },
+                "defaultVariant": "off",
+                "targeting": { "if": [{ "$ref": "emailSuffix" }, "on", "off"] }
+            },
+            "empty-targeting": {
+                "state": "ENABLED",
+                "variants": { "on": true, "off": false },
+                "defaultVariant": "off",
+                "targeting": {}
+            },
+            "static": {
+                "state": "ENABLED",
+                "variants": { "on": true, "off": false },
+                "defaultVariant": "off"
+            },
+            "invalid-rule": {
+                "state": "ENABLED",
+                "variants": { "on": true, "off": false },
+                "defaultVariant": "off",
+                "targeting": { "no_such_operator": [1] }
+            }
+        }
+    }"#;
+
+    let result = FlagParser::parse_string(config).unwrap();
+    let flag = &result.flags["targeted"];
+    assert!(flag.has_targeting());
+    let compiled = flag.compiled_targeting.as_ref().unwrap();
+    let data = json!({ "email": "user@example.com" });
+    assert_eq!(
+        crate::Operator::new()
+            .evaluate_json(compiled, &data)
+            .unwrap(),
+        Some("on".to_string())
+    );
+
+    for key in ["empty-targeting", "static"] {
+        assert!(!result.flags[key].has_targeting(), "{key}");
+        assert!(result.flags[key].compiled_targeting.is_none(), "{key}");
+    }
+
+    // Invalid rules still parse; evaluation reports the error.
+    let invalid = result.flags["invalid-rule"]
+        .compiled_targeting
+        .as_ref()
+        .unwrap();
+    assert!(
+        crate::Operator::new()
+            .evaluate_json(invalid, &json!({}))
+            .is_err()
+    );
+}

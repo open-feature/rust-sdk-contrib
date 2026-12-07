@@ -40,6 +40,34 @@ fn main() {
 }
 ```
 
+### Compiling rules once
+
+`Operator::apply` parses and compiles the rule on every call. To evaluate a rule
+repeatedly, compile it once; `FlagParser` already does this and stores the result in
+`FeatureFlag::compiled_targeting`.
+
+```rust
+use flagd_evaluation_engine::Operator;
+use open_feature::EvaluationContext;
+use serde_json::json;
+
+let operator = Operator::new();
+let compiled = operator
+    .compile(&json!({"if": [{"==": [{"var": "tier"}, "premium"]}, "gold", "silver"]}))
+    .unwrap();
+
+// OpenFeature context: targetingKey and $flagd are added for you
+let ctx = EvaluationContext::default().with_custom_field("tier", "premium");
+assert_eq!(operator.evaluate("my-flag", &compiled, &ctx).unwrap(), Some("gold".into()));
+
+// JSON data used as-is (keeps nulls, reads no clock): you add targetingKey and $flagd
+let data = json!({"tier": "basic", "$flagd": {"flagKey": "my-flag", "timestamp": 1765000000}});
+assert_eq!(operator.evaluate_json(&compiled, &data).unwrap(), Some("silver".into()));
+```
+
+On `wasm32-unknown-unknown` there is no system clock, so `evaluate` and `apply` omit
+`$flagd.timestamp`; use `evaluate_json` and supply it.
+
 ## License
 
 Apache 2.0 - See [LICENSE](./LICENSE) for more information.
