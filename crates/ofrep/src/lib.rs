@@ -153,6 +153,8 @@ fn percent_decode(input: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
             && let Some(byte) = std::str::from_utf8(&bytes[i + 1..i + 3])
                 .ok()
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
@@ -168,23 +170,25 @@ fn percent_decode(input: &str) -> String {
 }
 
 /// Parses `OFREP_HEADERS`: URL-decode the whole value, split on commas, then split each entry on
-/// its first `=`. Malformed entries are logged and skipped.
+/// its first `=`. Malformed entries are logged by position only, since values can be credentials,
+/// and skipped. Parsed values are marked sensitive so they stay out of debug output.
 fn parse_env_headers(raw: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    for entry in percent_decode(raw).split(',') {
+    for (index, entry) in percent_decode(raw).split(',').enumerate() {
         if entry.trim().is_empty() {
             continue;
         }
         let parsed = entry.split_once('=').and_then(|(name, value)| {
             let name = HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
-            let value = HeaderValue::from_str(value.trim()).ok()?;
+            let mut value = HeaderValue::from_str(value.trim()).ok()?;
+            value.set_sensitive(true);
             Some((name, value))
         });
         match parsed {
             Some((name, value)) => {
                 headers.append(name, value);
             }
-            None => warn!("Ignoring malformed entry in {}: '{}'", ENV_HEADERS, entry),
+            None => warn!("Ignoring malformed entry {} in {}", index + 1, ENV_HEADERS),
         }
     }
     headers
@@ -385,5 +389,20 @@ mod tests {
         };
 
         assert_eq!(options.base_url, "http://localhost:9999");
+    }
+
+    #[test]
+    fn test_percent_decode_needs_two_hex_digits() {
+        assert_eq!(percent_decode("a%+Ab"), "a%+Ab");
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("a%41"), "aA");
+    }
+
+    #[test]
+    fn test_env_header_values_are_sensitive_and_not_logged_in_debug() {
+        let headers = parse_env_headers("authorization=Bearer%20secret");
+
+        assert!(headers["authorization"].is_sensitive());
+        assert!(!format!("{headers:?}").contains("secret"));
     }
 }
