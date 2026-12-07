@@ -359,8 +359,12 @@ mod tests {
 
     #[test]
     fn test_env_headers_are_decoded_before_splitting() {
+        // The ADR says to URL-decode the whole value first, so the encoded comma in `a` is a
+        // separator and the value yields three headers. The encoded `=` in `c` only counts as
+        // the first `=` of its entry once decoded, so `c` gets the value `x=y`.
         let headers = parse_env_headers("a=1%2C b=2,c=x%3Dy");
 
+        assert_eq!(headers.len(), 3);
         assert_eq!(headers["a"], "1");
         assert_eq!(headers["b"], "2");
         assert_eq!(headers["c"], "x=y");
