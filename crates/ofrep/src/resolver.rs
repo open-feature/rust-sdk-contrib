@@ -39,6 +39,7 @@ impl Resolver {
         let mut client_builder = Client::builder()
             .default_headers(options.headers.clone())
             .connect_timeout(options.connect_timeout)
+            .timeout(options.timeout)
             .redirect(redirect::Policy::none());
 
         let url = Url::parse(&options.base_url).map_err(|e| {
@@ -1275,6 +1276,30 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.code, EvaluationErrorCode::InvalidContext);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test(tokio::test)]
+    async fn test_request_times_out_when_server_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            sleep(Duration::from_secs(30)).await;
+        });
+        let resolver = Resolver::new(&OfrepOptions {
+            base_url: format!("http://{address}"),
+            timeout: Duration::from_millis(300),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let result = resolver
+            .resolve_bool_value("test-flag", &EvaluationContext::default())
+            .await;
+
+        assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

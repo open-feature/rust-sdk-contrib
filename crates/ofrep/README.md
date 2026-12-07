@@ -49,6 +49,18 @@ Configurations can be provided as constructor options. The following options are
 | base_url                                | string                            | http://localhost:8016               |
 | headers                                 | HeaderMap                         | Empty Map                           |
 | connect_timeout                         | Duration                          | 10 seconds                          |
+| timeout                                 | Duration                          | 10 seconds                          |
+
+#### Environment variables
+`OfrepOptions::default()` reads these variables, and options set in code take precedence:
+
+| Variable          | Option     | Notes                                                                 |
+|-------------------|------------|-----------------------------------------------------------------------|
+| OFREP_ENDPOINT    | base_url   |                                                                       |
+| OFREP_HEADERS     | headers    | `key=value` pairs separated by commas, URL-decoded before splitting   |
+| OFREP_TIMEOUT_MS  | timeout    | milliseconds                                                          |
+
+Malformed header entries and an invalid timeout are logged and skipped.
 
 #### Code defaults
 An OFREP server can answer with an evaluation that has no `value`, deferring to the default

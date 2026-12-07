@@ -72,6 +72,7 @@ impl RestResolver {
             base_url,
             headers: Default::default(),
             connect_timeout,
+            timeout: Duration::from_secs(10),
             cert_path: options.cert_path.clone(),
         };
 
