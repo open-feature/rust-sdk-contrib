@@ -1,7 +1,6 @@
 use super::feature_flag::FeatureFlag;
 use super::feature_flag::ParsingResult;
 use crate::error::FlagdEvaluationError;
-use crate::targeting::Operator;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
@@ -31,17 +30,11 @@ impl FlagParser {
             .map(Self::convert_map_to_hashmap)
             .unwrap_or_default();
 
-        let operator = Operator::new();
         let mut flag_map = HashMap::new();
         for (key, value) in flags {
-            let mut flag: FeatureFlag = serde_json::from_value(value.clone())?;
-            if flag.has_targeting()
-                && let Some(targeting) = &flag.targeting
-            {
-                // A rule that fails to compile is left uncompiled; evaluating it
-                // through Operator::apply reports the error per evaluation.
-                flag.compiled_targeting = operator.compile(targeting).ok();
-            }
+            // Deserializing compiles the targeting rule; a rule that fails to
+            // compile is kept as TargetingState::Invalid.
+            let flag: FeatureFlag = serde_json::from_value(value.clone())?;
             flag_map.insert(key.clone(), flag);
         }
 
