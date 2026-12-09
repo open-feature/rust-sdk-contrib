@@ -25,12 +25,12 @@
 //!     let mut headers = HeaderMap::new();
 //!     headers.insert("color", HeaderValue::from_static("yellow"));
 //!
-//!     let provider = OfrepProvider::new(OfrepOptions {
-//!         base_url: "http://localhost:8016".to_string(),
-//!         headers: headers.clone(),
-//!         connect_timeout: Duration::from_secs(4),
-//!         ..Default::default()
-//!     }).await.unwrap();
+//!     let provider = OfrepProvider::new(
+//!         OfrepOptions::default()
+//!             .with_base_url("http://localhost:8016")
+//!             .with_headers(headers.clone())
+//!             .with_connect_timeout(Duration::from_secs(4)),
+//!     ).await.unwrap();
 //!
 //!     let context = EvaluationContext::default()
 //!                     .with_targeting_key("user-123")
@@ -97,6 +97,7 @@ const ENV_HEADERS: &str = "OFREP_HEADERS";
 const ENV_TIMEOUT_MS: &str = "OFREP_TIMEOUT_MS";
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OfrepOptions {
     pub base_url: String,
     pub headers: HeaderMap,
@@ -133,10 +134,48 @@ impl OfrepOptions {
             cert_path: None,
         }
     }
+
+    /// Sets the base URL of the OFREP service.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// Sets the headers sent with every request.
+    pub fn with_headers(mut self, headers: HeaderMap) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Sets the connection-phase timeout.
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+
+    /// Sets the total time allowed for one request, from sending it to reading the whole response.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sets the path to a PEM-encoded CA certificate file for TLS connections.
+    pub fn with_cert_path(mut self, cert_path: Option<String>) -> Self {
+        self.cert_path = cert_path;
+        self
+    }
 }
 
 fn parse_env_timeout(raw: &str) -> Option<Duration> {
     match raw.trim().parse::<u64>() {
+        Ok(0) => {
+            // reqwest treats a zero timeout as an immediate deadline, which fails every request.
+            warn!(
+                "Ignoring zero {}: a timeout must be positive",
+                ENV_TIMEOUT_MS
+            );
+            None
+        }
         Ok(ms) => Some(Duration::from_millis(ms)),
         Err(_) => {
             warn!("Ignoring invalid {}: '{}'", ENV_TIMEOUT_MS, raw);

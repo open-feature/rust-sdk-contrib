@@ -26,7 +26,9 @@ pub struct Resolver {
 impl Resolver {
     pub fn new(options: &OfrepOptions) -> Result<Self, OfrepError> {
         Ok(Self {
-            base_url: options.base_url.clone(),
+            // Trailing slashes are common in ConfigMaps and Helm values and would format to
+            // `//ofrep/v1/...`, which many routers answer with a redirect.
+            base_url: options.base_url.trim_end_matches('/').to_string(),
             metadata: ProviderMetadata::new("ofrep"),
             client: Self::build_client(options)?,
             retry_after: Mutex::new(Utc::now()),
@@ -34,6 +36,16 @@ impl Resolver {
     }
 
     fn build_client(options: &OfrepOptions) -> Result<Client, OfrepError> {
+        // reqwest treats a zero timeout as an immediate deadline, so every evaluation would fail
+        // before a byte is sent.
+        if options.timeout.is_zero() {
+            return Err(OfrepError::Config("timeout must be positive".to_string()));
+        }
+        if options.connect_timeout.is_zero() {
+            return Err(OfrepError::Config(
+                "connect_timeout must be positive".to_string(),
+            ));
+        }
         // A redirect would send the evaluation context to another origin, so it is reported as an
         // unexpected status instead of being followed.
         let mut client_builder = Client::builder()
@@ -1295,11 +1307,49 @@ mod tests {
         .unwrap();
 
         let started = std::time::Instant::now();
-        let result = resolver
+        let error = resolver
             .resolve_bool_value("test-flag", &EvaluationContext::default())
-            .await;
+            .await
+            .unwrap_err();
 
-        assert!(result.is_err());
+        assert!(matches!(error.code, EvaluationErrorCode::General(_)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test(tokio::test)]
+    async fn test_request_times_out_when_response_body_stalls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Sends 200 OK and the headers at once, then stalls before the announced body is complete.
+        // reqwest's `timeout` covers the request through reading the response body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{\"value\":",
+                )
+                .await
+                .unwrap();
+            sleep(Duration::from_secs(30)).await;
+        });
+        let resolver = Resolver::new(&OfrepOptions {
+            base_url: format!("http://{address}"),
+            timeout: Duration::from_millis(300),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let error = resolver
+            .resolve_bool_value("test-flag", &EvaluationContext::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, EvaluationErrorCode::ParseError);
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

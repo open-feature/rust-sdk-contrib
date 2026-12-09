@@ -25,12 +25,12 @@ async fn main() {
     let mut headers = HeaderMap::new();
     headers.insert("color", HeaderValue::from_static("yellow"));
 
-    let provider = OfrepProvider::new(OfrepOptions {
-        base_url: "http://localhost:8016".to_string(),
-        headers: headers.clone(),
-        connect_timeout: Duration::from_secs(4),
-        ..Default::default()
-    }).await.unwrap();
+    let provider = OfrepProvider::new(
+        OfrepOptions::default()
+            .with_base_url("http://localhost:8016")
+            .with_headers(headers.clone())
+            .with_connect_timeout(Duration::from_secs(4)),
+    ).await.unwrap();
 
     let context = EvaluationContext::default()
                     .with_targeting_key("user-123")
