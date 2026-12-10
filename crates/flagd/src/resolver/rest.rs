@@ -66,14 +66,16 @@ impl RestResolver {
             format!("{}://{}:{}", scheme, options.host, options.port)
         };
 
-        let connect_timeout = Duration::from_millis(options.deadline_ms as u64);
+        // deadline_ms is the unary evaluation deadline per the flagd specification, so it bounds
+        // the whole request, not only the connection phase.
+        let deadline = Duration::from_millis(options.deadline_ms as u64);
 
-        let ofrep_options = OfrepOptions {
-            base_url,
-            headers: Default::default(),
-            connect_timeout,
-            cert_path: options.cert_path.clone(),
-        };
+        let ofrep_options = OfrepOptions::default()
+            .with_base_url(base_url)
+            .with_headers(Default::default())
+            .with_connect_timeout(deadline)
+            .with_timeout(deadline)
+            .with_cert_path(options.cert_path.clone());
 
         OfrepProvider::new(ofrep_options)
             .await
