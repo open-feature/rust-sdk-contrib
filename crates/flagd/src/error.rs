@@ -57,6 +57,9 @@ impl From<flagd_evaluation_engine::error::FlagdEvaluationError> for FlagdError {
                 FlagdError::Config(s)
             }
             flagd_evaluation_engine::error::FlagdEvaluationError::Parse(s) => FlagdError::Parse(s),
+            flagd_evaluation_engine::error::FlagdEvaluationError::Targeting(s) => {
+                FlagdError::Provider(s)
+            }
             flagd_evaluation_engine::error::FlagdEvaluationError::Io(e) => FlagdError::Io(e),
             flagd_evaluation_engine::error::FlagdEvaluationError::Json(e) => FlagdError::Json(e),
         }

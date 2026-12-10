@@ -3,17 +3,15 @@ use crate::resolver::common::upstream::UpstreamConfig;
 use crate::resolver::in_process::targeting::Operator;
 use crate::{CacheService, FlagdOptions};
 use async_trait::async_trait;
-use flagd_evaluation_engine::FlagdEvaluationError;
 use open_feature::Value as OpenFeatureValue;
 use open_feature::provider::{FeatureProvider, ProviderMetadata, ResolutionDetails};
-use open_feature::{
-    EvaluationContext, EvaluationContextFieldValue, EvaluationError, EvaluationErrorCode,
-    FlagMetadata, FlagMetadataValue, StructValue, Value,
-};
+use open_feature::{EvaluationContext, EvaluationError, EvaluationErrorCode, StructValue, Value};
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::debug;
+
+use super::common::{enrich_context, evaluate_targeting, resolve_metadata};
 
 use crate::resolver::in_process::storage::GrpcStreamConnector;
 use crate::resolver::in_process::{FlagStore, StorageState, StorageStateChange};
@@ -211,21 +209,8 @@ impl InProcessResolver {
 
         let flag_metadata = resolve_metadata(&query_result.flag_set_metadata, &flag.metadata);
 
-        let (variant, reason) = if flag.get_targeting() == "{}" {
-            (flag.default_variant, open_feature::EvaluationReason::Static)
-        } else {
-            match self
-                .operator
-                .apply(flag_key, &flag.get_targeting(), &enriched_context)
-                .map_err(targeting_evaluation_error)?
-            {
-                Some(variant) => (variant, open_feature::EvaluationReason::TargetingMatch),
-                None => (
-                    flag.default_variant,
-                    open_feature::EvaluationReason::Default,
-                ),
-            }
-        };
+        let (variant, reason) =
+            evaluate_targeting(&self.operator, flag_key, &flag, &enriched_context)?;
 
         let variant_value = flag.variants.get(&variant).ok_or_else(|| {
             EvaluationError::builder()
@@ -280,94 +265,6 @@ impl InProcessResolver {
             reason: Some(reason),
             flag_metadata,
         })
-    }
-}
-
-fn targeting_evaluation_error(error: FlagdEvaluationError) -> EvaluationError {
-    let message = error.to_string();
-    let code = match error {
-        FlagdEvaluationError::Parse(_) | FlagdEvaluationError::Json(_) => {
-            EvaluationErrorCode::ParseError
-        }
-        _ => EvaluationErrorCode::General(message.clone()),
-    };
-
-    EvaluationError::builder()
-        .code(code)
-        .message(message)
-        .build()
-}
-
-fn enrich_context(
-    context: &EvaluationContext,
-    sync_metadata: &std::collections::HashMap<String, JsonValue>,
-) -> EvaluationContext {
-    let mut enriched = context.clone();
-
-    for (key, value) in sync_metadata {
-        if enriched.custom_fields.contains_key(key) {
-            continue;
-        }
-        if let Some(value) = context_field_value(value) {
-            enriched.add_custom_field(key.clone(), value);
-        }
-    }
-
-    enriched
-}
-
-fn context_field_value(value: &JsonValue) -> Option<EvaluationContextFieldValue> {
-    match value {
-        JsonValue::Bool(value) => Some(EvaluationContextFieldValue::Bool(*value)),
-        JsonValue::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                Some(EvaluationContextFieldValue::Int(value))
-            } else {
-                value.as_f64().map(EvaluationContextFieldValue::Float)
-            }
-        }
-        JsonValue::String(value) => Some(EvaluationContextFieldValue::String(value.clone())),
-        _ => None,
-    }
-}
-
-fn resolve_metadata(
-    flag_set_metadata: &std::collections::HashMap<String, JsonValue>,
-    flag_metadata: &std::collections::HashMap<String, JsonValue>,
-) -> Option<FlagMetadata> {
-    let mut metadata = FlagMetadata::default();
-
-    for (key, value) in flag_set_metadata {
-        if let Some(value) = metadata_value(value) {
-            metadata.add_value(key.clone(), value);
-        }
-    }
-
-    for (key, value) in flag_metadata {
-        if let Some(value) = metadata_value(value) {
-            metadata.add_value(key.clone(), value);
-        }
-    }
-
-    if metadata.values.is_empty() {
-        None
-    } else {
-        Some(metadata)
-    }
-}
-
-fn metadata_value(value: &JsonValue) -> Option<FlagMetadataValue> {
-    match value {
-        JsonValue::Bool(value) => Some(FlagMetadataValue::Bool(*value)),
-        JsonValue::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                Some(FlagMetadataValue::Int(value))
-            } else {
-                value.as_f64().map(FlagMetadataValue::Float)
-            }
-        }
-        JsonValue::String(value) => Some(FlagMetadataValue::String(value.clone())),
-        _ => None,
     }
 }
 
