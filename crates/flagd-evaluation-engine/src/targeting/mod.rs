@@ -1,11 +1,12 @@
 use crate::error::FlagdEvaluationError;
-use datalogic_rs::Engine;
 use datalogic_rs::bumpalo::Bump;
+use datalogic_rs::datavalue::OwnedDataValue;
 use datalogic_rs::operator::EvalContext;
 use datalogic_rs::{ArenaExt, CustomOperator, DataValue};
+use datalogic_rs::{Engine, Logic};
 use open_feature::{EvaluationContext, EvaluationContextFieldValue};
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 mod fractional;
 mod semver;
@@ -13,13 +14,82 @@ mod semver;
 use fractional::FractionalOperator;
 use semver::SemVerOperator;
 
+/// The datalogic engine with the flagd custom operators registered.
+///
+/// Shared by every [`Operator`], so a rule compiled by one operator (or by
+/// [`crate::FlagParser`]) can be evaluated by any other.
+fn shared_engine() -> &'static Arc<Engine> {
+    static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        Arc::new(
+            Engine::builder()
+                .add_operator("fractional", FractionalOperator)
+                .add_operator("sem_ver", SemVerOperator)
+                .add_operator("starts_with", StartsWithOperator)
+                .add_operator("ends_with", EndsWithOperator)
+                .build(),
+        )
+    })
+}
+
+/// A targeting rule compiled once, ready to be evaluated many times.
+///
+/// Cheap to clone (reference counted) and safe to share across threads.
+/// Create one with [`Operator::compile`]; [`crate::FlagParser`] and
+/// deserializing a [`crate::FeatureFlag`] compile its rule upfront (see
+/// [`crate::FeatureFlag::targeting_state`]).
+#[derive(Clone)]
+pub struct CompiledTargeting(Arc<Logic>);
+
+impl std::fmt::Debug for CompiledTargeting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CompiledTargeting").finish_non_exhaustive()
+    }
+}
+
+/// Compiles a targeting rule with the shared engine.
+pub(crate) fn compile_rule(
+    targeting_rule: &Value,
+) -> Result<CompiledTargeting, FlagdEvaluationError> {
+    shared_engine()
+        .compile_arc(targeting_rule)
+        .map(CompiledTargeting)
+        .map_err(|e| {
+            FlagdEvaluationError::Parse(format!("Failed to compile targeting rule: {:?}", e))
+        })
+}
+
+/// The result of evaluating a targeting rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TargetingOutcome {
+    /// The variant the rule selected, or `None` when it returned `null`
+    /// and the flag's default variant applies.
+    pub variant: Option<String>,
+}
+
+/// Source of `$flagd.timestamp`: Unix time in seconds, or `None` to omit it.
+type Clock = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
 /// JSONLogic-based targeting rule evaluator for flag evaluation
 ///
 /// Supports custom operators for flagd-specific targeting:
 /// - `fractional`: Consistent hashing for percentage-based rollouts
 /// - `sem_ver`: Semantic version comparison
+/// - `starts_with` / `ends_with`: String prefix and suffix comparison
+#[derive(Clone)]
 pub struct Operator {
     logic: Arc<Engine>,
+    /// `None` uses the system clock.
+    clock: Option<Clock>,
+}
+
+impl std::fmt::Debug for Operator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Operator")
+            .field("custom_clock", &self.clock.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Operator {
@@ -29,64 +99,156 @@ impl Default for Operator {
 }
 
 impl Operator {
+    /// An operator that reads `$flagd.timestamp` from the system clock.
+    ///
+    /// On `wasm32-unknown-unknown`, which has no system clock, the timestamp
+    /// is omitted unless a clock is supplied with [`Self::with_clock`].
     pub fn new() -> Self {
-        let logic = Engine::builder()
-            .add_operator("fractional", FractionalOperator)
-            .add_operator("sem_ver", SemVerOperator)
-            .add_operator("starts_with", StartsWithOperator)
-            .add_operator("ends_with", EndsWithOperator)
-            .build();
-
         Operator {
-            logic: Arc::new(logic),
+            logic: Arc::clone(shared_engine()),
+            clock: None,
         }
     }
 
+    /// An operator that takes `$flagd.timestamp` (Unix seconds) from `clock`.
+    ///
+    /// For hosts without a system clock (WASM, FFI) and for deterministic
+    /// tests of time-based rules. Returning `None` omits the timestamp.
+    pub fn with_clock(clock: impl Fn() -> Option<u64> + Send + Sync + 'static) -> Self {
+        Operator {
+            logic: Arc::clone(shared_engine()),
+            clock: Some(Arc::new(clock)),
+        }
+    }
+
+    fn now(&self) -> Option<u64> {
+        match &self.clock {
+            Some(clock) => clock(),
+            None => unix_now(),
+        }
+    }
+
+    /// Compiles a targeting rule so it can be evaluated repeatedly without
+    /// re-parsing it.
+    pub fn compile(
+        &self,
+        targeting_rule: &Value,
+    ) -> Result<CompiledTargeting, FlagdEvaluationError> {
+        compile_rule(targeting_rule)
+    }
+
+    /// Parses, compiles and evaluates a targeting rule in one step.
+    ///
+    /// Prefer [`Self::compile`] once plus [`Self::evaluate`] per evaluation.
     pub fn apply(
         &self,
         flag_key: &str,
         targeting_rule: &str,
         ctx: &EvaluationContext,
     ) -> Result<Option<String>, FlagdEvaluationError> {
-        let targeting_rule = Self::normalize_targeting_rule(targeting_rule)?;
-        let compiled = self.logic.compile(&targeting_rule).map_err(|e| {
-            FlagdEvaluationError::Parse(format!("Failed to compile targeting rule: {:?}", e))
-        })?;
+        let targeting_rule: Value = serde_json::from_str(targeting_rule)?;
+        let compiled = self.compile(&targeting_rule)?;
+        Ok(self.evaluate(flag_key, &compiled, ctx)?.variant)
+    }
 
-        // Build context data as serde_json::Value
+    /// Evaluates a compiled targeting rule against an OpenFeature context.
+    ///
+    /// `targetingKey`, `$flagd.flagKey` and `$flagd.timestamp` are added to
+    /// the evaluation data, overriding custom fields of the same name.
+    pub fn evaluate(
+        &self,
+        flag_key: &str,
+        compiled: &CompiledTargeting,
+        ctx: &EvaluationContext,
+    ) -> Result<TargetingOutcome, FlagdEvaluationError> {
         let context_data = self.build_context(flag_key, ctx);
+        self.evaluate_json(compiled, &context_data)
+    }
 
-        // Evaluate using datalogic-rs
+    /// Evaluates a compiled targeting rule against evaluation data given as
+    /// JSON, adding the flagd properties.
+    ///
+    /// `$flagd.flagKey` and `$flagd.timestamp` (from this operator's clock)
+    /// are set in `data`, replacing any `$flagd` the caller provided; `null`
+    /// values in `data` are preserved. `data` must be a JSON object (or
+    /// `null`, treated as empty). `targetingKey` is taken from `data` as is.
+    pub fn evaluate_json_enriched(
+        &self,
+        flag_key: &str,
+        compiled: &CompiledTargeting,
+        data: Value,
+    ) -> Result<TargetingOutcome, FlagdEvaluationError> {
+        let mut root = match data {
+            Value::Object(map) => map,
+            Value::Null => serde_json::Map::new(),
+            other => {
+                return Err(FlagdEvaluationError::Targeting(format!(
+                    "Evaluation data must be a JSON object, got {other}"
+                )));
+            }
+        };
+        root.insert("$flagd".to_string(), self.flagd_properties(flag_key));
+        self.evaluate_json(compiled, &Value::Object(root))
+    }
+
+    /// Evaluates a compiled targeting rule against evaluation data given as
+    /// JSON, used as-is.
+    ///
+    /// No flagd properties are added and no clock is read: the caller is
+    /// responsible for `targetingKey`, `$flagd.flagKey` and
+    /// `$flagd.timestamp`. Prefer [`Self::evaluate_json_enriched`] unless the
+    /// data already carries them.
+    ///
+    /// Per the flagd specification, a rule must return a variant name, a
+    /// boolean (shorthand for the `"true"`/`"false"` variants) or `null`
+    /// (the default variant); any other result is an error.
+    pub fn evaluate_json(
+        &self,
+        compiled: &CompiledTargeting,
+        data: &Value,
+    ) -> Result<TargetingOutcome, FlagdEvaluationError> {
         let mut session = self.logic.session();
-        match session.eval_str(&compiled, &context_data.to_string()) {
-            Ok(result) => {
-                // Convert result to Option<String>
-                match serde_json::from_str::<Value>(&result)? {
-                    Value::String(s) => Ok(Some(s)),
-                    Value::Null => Ok(None),
-                    _ => Ok(Some(result.to_string())),
-                }
+        let variant = match session.eval(&compiled.0, data) {
+            Ok(OwnedDataValue::String(s)) => Some(s),
+            Ok(OwnedDataValue::Bool(b)) => Some(b.to_string()),
+            Ok(OwnedDataValue::Null) => None,
+            Ok(other) => {
+                return Err(FlagdEvaluationError::Targeting(format!(
+                    "Targeting rule returned {}, expected a variant name, boolean or null",
+                    other.to_json_string()
+                )));
             }
             Err(e) => {
                 tracing::debug!("DataLogic evaluation error: {:?}", e);
-                Err(FlagdEvaluationError::Parse(format!(
+                return Err(FlagdEvaluationError::Parse(format!(
                     "Failed to evaluate targeting rule: {:?}",
                     e
-                )))
+                )));
             }
-        }
+        };
+        Ok(TargetingOutcome { variant })
     }
 
-    fn normalize_targeting_rule(targeting_rule: &str) -> Result<String, FlagdEvaluationError> {
-        let value: Value = serde_json::from_str(targeting_rule)?;
-        serde_json::to_string(&value).map_err(FlagdEvaluationError::from)
+    fn flagd_properties(&self, flag_key: &str) -> Value {
+        let mut flagd_props = serde_json::Map::new();
+        flagd_props.insert("flagKey".to_string(), Value::String(flag_key.to_string()));
+        if let Some(timestamp) = self.now() {
+            flagd_props.insert(
+                "timestamp".to_string(),
+                Value::Number(serde_json::Number::from(timestamp)),
+            );
+        }
+        Value::Object(flagd_props)
     }
 
     fn build_context(&self, flag_key: &str, ctx: &EvaluationContext) -> Value {
-        // Create a JSON object for our context
         let mut root = serde_json::Map::new();
 
-        // Add targeting key if present
+        // Custom fields first, so the flagd properties below take precedence.
+        for (key, value) in &ctx.custom_fields {
+            root.insert(key.clone(), self.evaluation_context_value_to_json(value));
+        }
+
         if let Some(targeting_key) = &ctx.targeting_key {
             root.insert(
                 "targetingKey".to_string(),
@@ -94,29 +256,8 @@ impl Operator {
             );
         }
 
-        // Add flagd metadata
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        root.insert("$flagd".to_string(), self.flagd_properties(flag_key));
 
-        // Create flagd object
-        let mut flagd_props = serde_json::Map::new();
-        flagd_props.insert("flagKey".to_string(), Value::String(flag_key.to_string()));
-        flagd_props.insert(
-            "timestamp".to_string(),
-            Value::Number(serde_json::Number::from(timestamp)),
-        );
-
-        // Add flagd object to main object
-        root.insert("$flagd".to_string(), Value::Object(flagd_props));
-
-        // Add custom fields
-        for (key, value) in &ctx.custom_fields {
-            root.insert(key.clone(), self.evaluation_context_value_to_json(value));
-        }
-
-        // Return the JSON object
         Value::Object(root)
     }
 
@@ -180,6 +321,23 @@ impl Operator {
     }
 }
 
+/// Current Unix time in seconds, or `None` where the target has no clock.
+/// The default clock of [`Operator`].
+///
+/// `std::time::SystemTime::now()` panics on `wasm32-unknown-unknown`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn unix_now() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn unix_now() -> Option<u64> {
+    None
+}
+
 struct StartsWithOperator;
 struct EndsWithOperator;
 
@@ -220,6 +378,7 @@ fn string_op(args: &[&DataValue<'_>], op: impl Fn(&str, &str) -> bool) -> bool {
 mod tests {
     use super::*;
     use open_feature::{EvaluationContext, StructValue, Value as OFValue};
+    use serde_json::json;
     use std::collections::HashMap;
 
     #[test]
@@ -448,5 +607,219 @@ mod tests {
 
         let result = operator.apply("test-flag", rule, &ctx).unwrap();
         assert_eq!(result, Some("none".to_string()));
+    }
+
+    fn fractional_basic_rule() -> Value {
+        let mut rule = vec![serde_json::json!({"var": "hashing_input"})];
+        rule.extend((1..=25).map(|i| serde_json::json!([format!("bucket{i}"), 4])));
+        serde_json::json!({ "fractional": rule })
+    }
+
+    #[test]
+    fn test_compiled_evaluate_matches_apply() {
+        let operator = Operator::new();
+        let rule = r#"{"if": [{"ends_with": [{"var": "email"}, "@company.com"]}, "internal", "external"]}"#;
+        let compiled = operator
+            .compile(&serde_json::from_str(rule).unwrap())
+            .unwrap();
+
+        for email in ["a@company.com", "a@example.com"] {
+            let ctx = EvaluationContext::default().with_custom_field("email", email);
+            assert_eq!(
+                operator
+                    .evaluate("test-flag", &compiled, &ctx)
+                    .unwrap()
+                    .variant,
+                operator.apply("test-flag", rule, &ctx).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_compiled_rule_is_shared_across_operators() {
+        let compiled = Operator::new()
+            .compile(&serde_json::json!({"starts_with": [{"var": "id"}, "abc"]}))
+            .unwrap();
+        let ctx = EvaluationContext::default().with_custom_field("id", "abcdef");
+
+        let result = Operator::new()
+            .evaluate("test-flag", &compiled, &ctx)
+            .unwrap();
+        assert_eq!(result.variant, Some("true".to_string()));
+    }
+
+    #[test]
+    fn test_unknown_operator_errors_at_evaluation() {
+        let operator = Operator::new();
+        let compiled = operator
+            .compile(&serde_json::json!({"no_such_operator": [1]}))
+            .unwrap();
+        assert!(
+            operator
+                .evaluate_json(&compiled, &serde_json::json!({}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_evaluate_json_uses_data_verbatim() {
+        let operator = Operator::new();
+        let compiled = operator
+            .compile(&serde_json::json!({"var": "$flagd.flagKey"}))
+            .unwrap();
+
+        // No enrichment: $flagd is only present if the caller provides it.
+        assert_eq!(
+            operator
+                .evaluate_json(&compiled, &serde_json::json!({}))
+                .unwrap()
+                .variant,
+            None
+        );
+        let data = serde_json::json!({"$flagd": {"flagKey": "my-flag", "timestamp": 1}});
+        assert_eq!(
+            operator.evaluate_json(&compiled, &data).unwrap().variant,
+            Some("my-flag".to_string())
+        );
+    }
+
+    /// Expectations from flagd-testbed v3.11.0 targeting.feature
+    /// ("Fractional operator with advanced structures", @fractional-v3).
+    /// The null cases cannot be expressed through an OpenFeature context.
+    #[test]
+    fn test_evaluate_json_preserves_nulls_for_fractional_bucketing() {
+        let operator = Operator::new();
+        let compiled = operator.compile(&fractional_basic_rule()).unwrap();
+
+        for (hashing_input, expected) in [
+            (r#"{"a": [] }"#, "bucket12"),
+            (r#"{"a": [1, [], 3], "b": null}"#, "bucket3"),
+            (r#"{"a": [1, "two", true, [], null]}"#, "bucket23"),
+            (r#"{"x": [{"a": {"b": null}}] }"#, "bucket6"),
+        ] {
+            let input: Value = serde_json::from_str(hashing_input).unwrap();
+            let data = serde_json::json!({ "hashing_input": input });
+            assert_eq!(
+                operator.evaluate_json(&compiled, &data).unwrap().variant,
+                Some(expected.to_string()),
+                "hashing_input {hashing_input}"
+            );
+        }
+    }
+
+    fn eval_json(rule: Value, data: Value) -> Result<TargetingOutcome, FlagdEvaluationError> {
+        let operator = Operator::new();
+        operator.evaluate_json(&operator.compile(&rule).unwrap(), &data)
+    }
+
+    #[test]
+    fn test_boolean_result_is_variant_shorthand() {
+        for (rule, expected) in [(json!(true), "true"), (json!(false), "false")] {
+            let outcome = eval_json(json!({"if": [true, rule, null]}), json!({})).unwrap();
+            assert_eq!(outcome.variant.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_non_variant_results_are_errors() {
+        for result in [json!(1), json!(1.5), json!(["a"]), json!({"a": 1})] {
+            assert!(
+                matches!(
+                    eval_json(json!({"var": "result"}), json!({ "result": result })),
+                    Err(FlagdEvaluationError::Targeting(_))
+                ),
+                "{result}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_flagd_properties_override_custom_fields() {
+        let operator = Operator::with_clock(|| Some(42));
+        let ctx = EvaluationContext::default()
+            .with_targeting_key("real-key")
+            .with_custom_field("targetingKey", "spoofed")
+            .with_custom_field("$flagd", "spoofed");
+
+        let data = operator.build_context("real-flag", &ctx);
+        assert_eq!(data["targetingKey"], "real-key");
+        assert_eq!(
+            data["$flagd"],
+            json!({"flagKey": "real-flag", "timestamp": 42})
+        );
+    }
+
+    #[test]
+    fn test_injected_clock_drives_timestamp_rules() {
+        let rule = json!({"if": [{"<": [{"var": "$flagd.timestamp"}, 1000]}, "active", "expired"]});
+        let ctx = EvaluationContext::default();
+        for (now, expected) in [(999, "active"), (1000, "expired")] {
+            let operator = Operator::with_clock(move || Some(now));
+            let compiled = operator.compile(&rule).unwrap();
+            assert_eq!(
+                operator
+                    .evaluate("f", &compiled, &ctx)
+                    .unwrap()
+                    .variant
+                    .as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                operator
+                    .evaluate_json_enriched("f", &compiled, json!({}))
+                    .unwrap()
+                    .variant
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn test_evaluate_json_enriched_adds_flagd_and_keeps_nulls() {
+        let operator = Operator::with_clock(|| Some(7));
+        let compiled = operator
+            .compile(&json!({"cat": [{"var": "$flagd.flagKey"}, "/", {"var": "$flagd.timestamp"}]}))
+            .unwrap();
+        let data = json!({"$flagd": {"flagKey": "spoofed"}, "n": null});
+        assert_eq!(
+            operator
+                .evaluate_json_enriched("my-flag", &compiled, data)
+                .unwrap()
+                .variant
+                .as_deref(),
+            Some("my-flag/7")
+        );
+
+        // Null data is an empty object; any other non-object is rejected.
+        let key = operator.compile(&json!({"var": "$flagd.flagKey"})).unwrap();
+        assert_eq!(
+            operator
+                .evaluate_json_enriched("my-flag", &key, Value::Null)
+                .unwrap()
+                .variant
+                .as_deref(),
+            Some("my-flag")
+        );
+        assert!(
+            operator
+                .evaluate_json_enriched("my-flag", &key, json!([1]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_enriched_fractional_shorthand_hashes_flag_key() {
+        let operator = Operator::new();
+        let compiled = operator
+            .compile(&json!({"fractional": [["a", 50], ["b", 50]]}))
+            .unwrap();
+        let ctx = EvaluationContext::default().with_targeting_key("user-1");
+        assert_eq!(
+            operator
+                .evaluate_json_enriched("flag", &compiled, json!({"targetingKey": "user-1"}))
+                .unwrap(),
+            operator.evaluate("flag", &compiled, &ctx).unwrap()
+        );
     }
 }
