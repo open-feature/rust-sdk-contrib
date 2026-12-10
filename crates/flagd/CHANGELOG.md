@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.0](https://github.com/open-feature/rust-sdk-contrib/compare/open-feature-flagd-v0.3.1...open-feature-flagd-v0.4.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **flagd-evaluation-engine:** compile targeting upfront, add JSON context input ([#202](https://github.com/open-feature/rust-sdk-contrib/issues/202))
+* **flagd:** migrate RPC resolver to flagd.evaluation.v2 ([#179](https://github.com/open-feature/rust-sdk-contrib/issues/179))
+
+### ✨ New Features
+
+* **flagd-evaluation-engine:** compile targeting upfront, add JSON context input ([#202](https://github.com/open-feature/rust-sdk-contrib/issues/202)) ([07d1e83](https://github.com/open-feature/rust-sdk-contrib/commit/07d1e83faaa1d6d067c5be7db1c5568de1bb37fe))
+* **flagd:** migrate RPC resolver to flagd.evaluation.v2 ([#179](https://github.com/open-feature/rust-sdk-contrib/issues/179)) ([4ff3134](https://github.com/open-feature/rust-sdk-contrib/commit/4ff3134feb0ad19ca9a71be101521205df5fb110))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * flagd-evaluation-engine bumped from 0.1.0 to 0.2.0
+
 ## [0.3.1](https://github.com/open-feature/rust-sdk-contrib/compare/open-feature-flagd-v0.3.0...open-feature-flagd-v0.3.1) (2026-11-17)
 
 
