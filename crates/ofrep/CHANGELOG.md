@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/open-feature/rust-sdk-contrib/compare/open-feature-ofrep-v0.1.3...open-feature-ofrep-v0.2.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **ofrep:** add a request timeout and read OFREP_* environment variables ([#203](https://github.com/open-feature/rust-sdk-contrib/issues/203))
+
+### ✨ New Features
+
+* **ofrep:** add a request timeout and read OFREP_* environment variables ([#203](https://github.com/open-feature/rust-sdk-contrib/issues/203)) ([123213a](https://github.com/open-feature/rust-sdk-contrib/commit/123213a96e8af7604d89b3cd7b2547a0096b36fe))
+
 ## [0.1.3](https://github.com/open-feature/rust-sdk-contrib/compare/open-feature-ofrep-v0.1.2...open-feature-ofrep-v0.1.3) (2026-11-17)
 
 
