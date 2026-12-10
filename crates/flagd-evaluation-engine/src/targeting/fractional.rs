@@ -300,4 +300,56 @@ mod tests {
             Some("heads".to_string())
         );
     }
+
+    #[test]
+    fn fractional_accepts_a_computed_variant() {
+        let operator = Operator::new();
+        let rule = r#"{
+            "fractional": [
+                [{"cat": ["r", "ed"]}, 100],
+                ["blue", 0]
+            ]
+        }"#;
+
+        let ctx = EvaluationContext::default().with_targeting_key("user-1");
+        assert_eq!(
+            operator.apply("test-flag", rule, &ctx).unwrap(),
+            Some("red".to_string())
+        );
+    }
+
+    #[test]
+    fn fractional_returns_none_for_a_non_primitive_computed_variant() {
+        let operator = Operator::new();
+        let ctx = EvaluationContext::default().with_targeting_key("user-1");
+
+        let array_rule = r#"{
+            "fractional": [
+                [{"merge": [["a"], ["b"]]}, 100],
+                ["blue", 0]
+            ]
+        }"#;
+        assert_eq!(operator.apply("test-flag", array_rule, &ctx).unwrap(), None);
+
+        let object_rule = r#"{
+            "fractional": [
+                [{"var": "details"}, 100],
+                ["blue", 0]
+            ]
+        }"#;
+        let mut fields = HashMap::new();
+        fields.insert("k".to_string(), Value::Int(1));
+        let object_ctx = EvaluationContext::default()
+            .with_targeting_key("user-1")
+            .with_custom_field(
+                "details",
+                EvaluationContextFieldValue::Struct(Arc::new(StructValue { fields })),
+            );
+        assert_eq!(
+            operator
+                .apply("test-flag", object_rule, &object_ctx)
+                .unwrap(),
+            None
+        );
+    }
 }
