@@ -284,7 +284,7 @@ mod tests {
     fn create_test_flag(state: &str, default_variant: &str) -> FeatureFlag {
         FeatureFlag::new(
             state,
-            default_variant,
+            Some(default_variant.to_string()),
             HashMap::from([
                 ("on".to_string(), json!(true)),
                 ("off".to_string(), json!(false)),

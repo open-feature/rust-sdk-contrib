@@ -13,7 +13,7 @@ use std::collections::HashMap;
 #[non_exhaustive]
 pub struct FeatureFlag {
     pub state: String,
-    pub default_variant: String,
+    pub default_variant: Option<String>,
     pub variants: HashMap<String, serde_json::Value>,
     targeting: Option<serde_json::Value>,
     pub metadata: HashMap<String, serde_json::Value>,
@@ -40,7 +40,8 @@ pub enum TargetingState {
 #[serde(rename_all = "camelCase")]
 struct RawFeatureFlag {
     state: String,
-    default_variant: String,
+    #[serde(default)]
+    default_variant: Option<String>,
     variants: HashMap<String, serde_json::Value>,
     targeting: Option<serde_json::Value>,
     #[serde(default)]
@@ -74,7 +75,7 @@ impl FeatureFlag {
     /// Creates a flag, compiling its targeting rule.
     pub fn new(
         state: impl Into<String>,
-        default_variant: impl Into<String>,
+        default_variant: Option<String>,
         variants: HashMap<String, serde_json::Value>,
         targeting: Option<serde_json::Value>,
         metadata: HashMap<String, serde_json::Value>,
@@ -82,7 +83,7 @@ impl FeatureFlag {
         let targeting_state = compile_targeting(targeting.as_ref());
         FeatureFlag {
             state: state.into(),
-            default_variant: default_variant.into(),
+            default_variant,
             variants,
             targeting,
             metadata,
