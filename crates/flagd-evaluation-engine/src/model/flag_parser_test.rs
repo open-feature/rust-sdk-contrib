@@ -206,7 +206,7 @@ fn feature_flag_keeps_compiled_rule_in_sync() {
     // An explicit null rule is static, like an absent one.
     let null_rule = FeatureFlag::new(
         "ENABLED",
-        "off",
+        Some("off".to_string()),
         HashMap::new(),
         Some(serde_json::Value::Null),
         HashMap::new(),
@@ -215,5 +215,68 @@ fn feature_flag_keeps_compiled_rule_in_sync() {
     assert!(matches!(
         null_rule.targeting_state(),
         TargetingState::Static
+    ));
+}
+
+#[test]
+fn parse_string_accepts_flags_without_a_default_variant() {
+    // defaultVariant is optional and may be null per the flag definitions
+    // schema, so a flag set that contains such a flag must still parse and
+    // must not take the valid flags down with it.
+    let config = r#"{
+        "flags": {
+            "valid": {
+                "state": "ENABLED",
+                "variants": { "on": true, "off": false },
+                "defaultVariant": "on"
+            },
+            "omitted": {
+                "state": "ENABLED",
+                "variants": { "small": 10, "big": 1000 }
+            },
+            "null-default": {
+                "state": "ENABLED",
+                "variants": { "on": true, "off": false },
+                "defaultVariant": null
+            }
+        }
+    }"#;
+
+    let result =
+        FlagParser::parse_string(config).expect("a flag without defaultVariant must parse");
+
+    assert_eq!(result.flags.len(), 3);
+    assert_eq!(
+        result.flags.get("valid").unwrap().default_variant,
+        Some("on".to_string())
+    );
+    assert_eq!(result.flags.get("omitted").unwrap().default_variant, None);
+    assert_eq!(
+        result.flags.get("null-default").unwrap().default_variant,
+        None
+    );
+}
+
+#[test]
+fn parse_string_keeps_targeting_when_the_default_variant_is_missing() {
+    let config = r#"{
+        "flags": {
+            "no-default": {
+                "state": "ENABLED",
+                "variants": { "normal": "CFO", "special": "CEO" },
+                "targeting": {
+                    "if": [{ "==": [{ "var": "email" }, "jobs@orange.com"] }, "special", null]
+                }
+            }
+        }
+    }"#;
+
+    let result = FlagParser::parse_string(config).unwrap();
+    let flag = result.flags.get("no-default").unwrap();
+
+    assert_eq!(flag.default_variant, None);
+    assert!(matches!(
+        flag.targeting_state(),
+        TargetingState::Compiled(_)
     ));
 }
