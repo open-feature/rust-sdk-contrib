@@ -153,6 +153,14 @@ async fn joins_prefix_and_flag_key() {
             );
         }
     }
+
+    let bare = param("my-flag", "true");
+    let p = provider(&[&bare], AwsSsmOptions::new().with_prefix("")).await;
+    assert!(p.resolve_bool_value("my-flag", &ctx()).await.unwrap().value);
+
+    let root = param("/my-flag", "true");
+    let p = provider(&[&root], AwsSsmOptions::new().with_prefix("/")).await;
+    assert!(p.resolve_bool_value("my-flag", &ctx()).await.unwrap().value);
 }
 
 #[tokio::test]
