@@ -116,11 +116,15 @@ impl AwsSsmProvider {
 
     fn parameter_name<'a>(&self, flag_key: &'a str) -> Cow<'a, str> {
         match self.options.prefix.as_deref() {
-            Some(prefix) if !prefix.is_empty() => Cow::Owned(format!(
-                "{}/{}",
-                prefix.trim_end_matches('/'),
-                flag_key.trim_start_matches('/')
-            )),
+            Some(prefix) if !prefix.is_empty() => {
+                let trimmed = prefix.trim_matches('/');
+                let key = flag_key.trim_start_matches('/');
+                if trimmed.is_empty() {
+                    Cow::Owned(format!("/{key}"))
+                } else {
+                    Cow::Owned(format!("/{trimmed}/{key}"))
+                }
+            }
             _ => Cow::Borrowed(flag_key),
         }
     }

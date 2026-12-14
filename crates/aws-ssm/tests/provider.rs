@@ -144,7 +144,7 @@ async fn joins_prefix_and_flag_key() {
     let rule = param("/app/prod/new-checkout", "true");
     let rules = [&rule];
 
-    for prefix in ["/app/prod", "/app/prod/"] {
+    for prefix in ["/app/prod", "/app/prod/", "app/prod", "app/prod/"] {
         let p = provider(&rules, AwsSsmOptions::new().with_prefix(prefix)).await;
         for key in ["new-checkout", "/new-checkout"] {
             assert!(
