@@ -59,9 +59,10 @@ impl AwsSsmOptions {
 
     /// Prefix joined to every flag key with a single `/`.
     ///
-    /// With prefix `/myapp/prod/features`, flag `new-checkout` resolves to
-    /// `/myapp/prod/features/new-checkout`. Without a prefix, the flag key is used as
-    /// the parameter name unchanged.
+    /// With prefix `/myapp/prod/features` (or `myapp/prod/features`), flag `new-checkout`
+    /// resolves to `/myapp/prod/features/new-checkout`. A missing leading `/` is added
+    /// automatically, and an empty prefix is ignored. Without a prefix, the flag key is
+    /// used as the parameter name unchanged.
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = Some(prefix.into());
         self

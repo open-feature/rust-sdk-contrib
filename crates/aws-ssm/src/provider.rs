@@ -63,11 +63,31 @@ impl fmt::Debug for AwsSsmProvider {
 impl AwsSsmProvider {
     /// Creates a provider from an existing SSM client.
     ///
-    /// Unless disabled with [`AwsSsmOptions::with_startup_check`], this makes one
+    /// Use this when you need custom client configuration (such as a LocalStack endpoint,
+    /// custom retries, or a specific HTTP client).
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use open_feature_aws_ssm::{AwsSsmOptions, AwsSsmProvider, aws_sdk_ssm};
+    ///
+    /// # async fn example(sdk_config: &aws_types::SdkConfig) -> Result<(), Box<dyn std::error::Error>> {
+    /// let config = aws_sdk_ssm::config::Builder::from(sdk_config)
+    ///     .endpoint_url("http://localhost:4566")
+    ///     .build();
+    /// let client = aws_sdk_ssm::Client::from_conf(config);
+    ///
+    /// let provider = AwsSsmProvider::new(client, AwsSsmOptions::new()).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Unless disabled with [`AwsSsmOptions::with_startup_check`], runs one
     /// `GetParameter` call against the probe parameter and returns
     /// [`AwsSsmError::StartupCheck`] if it fails for any reason other than the
-    /// parameter not existing. Bad credentials, region or IAM setup therefore fail
-    /// at startup, not on the first evaluation.
+    /// parameter not existing.
     pub async fn new(client: Client, options: AwsSsmOptions) -> Result<Self, AwsSsmError> {
         let cache = options
             .cache_ttl

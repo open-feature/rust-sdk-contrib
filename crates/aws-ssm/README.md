@@ -82,6 +82,7 @@ re-exports `aws_sdk_ssm` so the versions always match.
 |---|---|---|
 | none | `/features/new-checkout` | `/features/new-checkout` |
 | `/myapp/prod` | `new-checkout` | `/myapp/prod/new-checkout` |
+| `myapp/prod` | `new-checkout` | `/myapp/prod/new-checkout` |
 | `/myapp/prod/` | `/new-checkout` | `/myapp/prod/new-checkout` |
 | `/myapp/prod` | `new-checkout:3` | `/myapp/prod/new-checkout:3` (version 3) |
 | `/myapp/prod` | `new-checkout:live` | `/myapp/prod/new-checkout:live` (label `live`) |
