@@ -19,7 +19,7 @@ is parsed into the requested type. This is the Rust counterpart of the
 ## Installation
 
 ```bash
-cargo add open-feature open-feature-aws-ssm
+cargo add tokio open-feature open-feature-aws-ssm
 cargo add aws-config # to load AWS credentials and region
 ```
 
