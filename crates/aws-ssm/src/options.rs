@@ -20,7 +20,7 @@ pub const DEFAULT_PROBE_PARAMETER: &str = "__openfeature_probe__";
 ///     .with_decryption(true)
 ///     .with_cache_ttl(Duration::from_secs(30));
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AwsSsmOptions {
     pub(crate) decryption: bool,
     pub(crate) prefix: Option<String>,

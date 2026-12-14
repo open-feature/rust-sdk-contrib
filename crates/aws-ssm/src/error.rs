@@ -99,6 +99,16 @@ mod tests {
                 },
                 EvaluationErrorCode::General("AWS SSM request failed".into()),
             ),
+            (
+                AwsSsmError::StartupCheck {
+                    source: Box::new(AwsSsmError::Api {
+                        name: "probe".into(),
+                        code: Some("AccessDeniedException".into()),
+                        message: "denied".into(),
+                    }),
+                },
+                EvaluationErrorCode::ProviderNotReady,
+            ),
         ];
 
         for (error, expected) in cases {
