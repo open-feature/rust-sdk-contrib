@@ -19,7 +19,7 @@ pub(crate) struct Cache {
 #[derive(Debug)]
 struct Entry {
     lookup: CachedLookup,
-    expires_at: Instant,
+    inserted_at: Instant,
 }
 
 impl Cache {
@@ -35,14 +35,14 @@ impl Cache {
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
         entries
             .get(name)
-            .filter(|entry| Instant::now() < entry.expires_at)
+            .filter(|entry| entry.inserted_at.elapsed() < self.ttl)
             .map(|entry| entry.lookup.clone())
     }
 
     pub(crate) fn insert(&self, name: String, lookup: CachedLookup) {
         let entry = Entry {
             lookup,
-            expires_at: Instant::now() + self.ttl,
+            inserted_at: Instant::now(),
         };
         self.entries
             .write()
@@ -76,5 +76,12 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         assert!(cache.get("a").is_none());
         assert!(cache.get("missing").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn max_ttl_does_not_overflow() {
+        let cache = Cache::new(Duration::MAX);
+        cache.insert("a".into(), value("1"));
+        assert_eq!(cache.get("a").unwrap().unwrap().value, "1");
     }
 }
