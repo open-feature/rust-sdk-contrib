@@ -32,7 +32,7 @@ jobs:
           - name: independent providers
             config_file: release-please-independent-providers-config.json
             manifest_file: .release-please-manifest-independent-providers.json
-            publish_order: '["crates/env-var","crates/flagsmith","crates/flipt"]'
+            publish_order: '["crates/env-var","crates/flagsmith","crates/flipt", "crates/aws-ssm"]'
             submodules: false
             install_protobuf: false
     steps:
