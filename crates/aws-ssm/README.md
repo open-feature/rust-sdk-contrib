@@ -50,6 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut api = OpenFeature::singleton_mut().await;
     api.set_provider(provider).await;
     let client = api.create_client();
+    drop(api);
 
     // Reads /myapp/prod/features/new-checkout
     let enabled = client

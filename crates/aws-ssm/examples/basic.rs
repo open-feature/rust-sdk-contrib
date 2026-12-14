@@ -39,6 +39,7 @@
 use std::fmt::Debug;
 use std::time::Duration;
 
+use aws_config::BehaviorVersion;
 use open_feature::{EvaluationDetails, EvaluationResult, OpenFeature, StructValue};
 use open_feature_aws_ssm::{AwsSsmOptions, AwsSsmProvider};
 
@@ -56,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         options = options.with_probe_parameter(probe);
     }
 
-    let sdk_config = aws_config::load_from_env().await;
+    let sdk_config = aws_config::load_defaults(BehaviorVersion::latest()).await;
     println!(
         "region={} endpoint={} prefix={prefix} decrypt={decrypt} cache_ttl={ttl:?}",
         sdk_config.region().map_or("<none>", |r| r.as_ref()),
