@@ -1,0 +1,46 @@
+[package]
+name = "open-feature-aws-ssm"
+version = "0.1.0"
+edition = "2024"
+# MSRV is driven by the AWS SDK for Rust, which tracks recent stable releases.
+rust-version = "1.94.1"
+authors = ["James Eastham <dev@jameseastham.co.uk>"]
+license = "Apache-2.0"
+description = "AWS Systems Manager Parameter Store provider for OpenFeature"
+homepage = "https://openfeature.dev"
+repository = "https://github.com/open-feature/rust-sdk-contrib"
+readme = "README.md"
+categories = ["config", "api-bindings"]
+keywords = ["openfeature", "feature-flags", "aws", "ssm", "parameter-store"]
+
+[badges]
+maintenance = { status = "actively-developed" }
+
+[features]
+default = ["default-https-client", "rt-tokio"]
+# Use the AWS SDK's default HTTPS client (hyper 1 + rustls). Disable this and configure
+# `aws_sdk_ssm::Config::http_client` yourself to pick a different TLS stack.
+default-https-client = ["aws-sdk-ssm/default-https-client"]
+# Use tokio for the AWS SDK's sleep and time implementations.
+rt-tokio = ["aws-sdk-ssm/rt-tokio"]
+
+[dependencies]
+open-feature = { version = "0.3", features = ["serde_json"] }
+async-trait = "0.1"
+# `default-features = false` drops the legacy hyper 0.14 / rustls 0.21 stack.
+aws-sdk-ssm = { version = "1", default-features = false }
+aws-types = "1"
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-ssm = { version = "1", default-features = false, features = ["test-util", "rt-tokio"] }
+aws-smithy-mocks = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
+
+[[example]]
+name = "basic"
+required-features = ["default-https-client", "rt-tokio"]
