@@ -82,9 +82,8 @@ Keep the `branch` lines in `.gitmodules`: Renovate reads them as the pinned vers
    they exist.
 3. Register it with release-please in the independent providers lane (the flagd family is only for
    crates that are part of flagd):
-   - add `"crates/<name>": {}` to `packages` in `release-please-independent-providers-config.json`;
-   - add a version entry to `.release-please-manifest-independent-providers.json` (see
-     [Versioning](#versioning));
+   - add `"crates/<name>": { "initial-version": "<version>" }` to `packages` in
+     `release-please-independent-providers-config.json` (see [Versioning](#versioning));
    - add `"crates/<name>"` to the independent providers `publish_order` in
      `.github/workflows/release-please.yml`.
 4. CI needs no change: the build, test, lint and MSRV jobs run over the whole workspace. Edit
@@ -93,10 +92,12 @@ Keep the `branch` lines in `.gitmodules`: Renovate reads them as the pinned vers
 
 ### Versioning
 
-release-please reads a new crate's current version from its entry in
-`.release-please-manifest-independent-providers.json` and bumps the first release from there. Add
-the version from the crate's `Cargo.toml`, for example `"crates/acme": "0.1.0"`. Without an entry,
-release-please makes the first release `1.0.0`.
+A new crate's first version comes from `initial-version` on its entry in
+`release-please-independent-providers-config.json`, for example
+`"crates/acme": { "initial-version": "0.1.0" }`. Don't add the crate to
+`.release-please-manifest-independent-providers.json`: release-please treats a manifest entry as an
+earlier release and bumps from it, and it adds the entry itself when it releases the crate. Without
+`initial-version`, the first release is `1.0.0`.
 
 ## Documentation
 
@@ -134,7 +135,9 @@ This includes the flagd container tests, which need Docker. Without Docker, test
 (`cargo test -p open-feature-flagd --lib`).
 
 CI (`.github/workflows/rust.yml`) runs the tests, the lint job and the MSRV check on every pull
-request, and its `CI Gate` job fails if any of them fails.
+request, and its `CI Gate` job fails if any of them fails. On an independent provider's release PR
+(branch `release-please--branches--main--components--<crate>`), the test and Clippy steps cover only
+that crate; formatting and the MSRV check still cover the whole workspace.
 
 ## Developer Certificate of Origin
 
