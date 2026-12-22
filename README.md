@@ -8,4 +8,4 @@ Apache 2.0 - See [LICENSE](./LICENSE) for more information.
 
 ## Documents
 
-- [Contribution Guideline](./CONTRIBUTION.md)
+- [Contribution Guideline](./CONTRIBUTING.md)
