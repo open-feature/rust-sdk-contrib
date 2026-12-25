@@ -140,6 +140,10 @@ async fn main() {
 In-process evaluation is performed locally. Flag configurations are sourced via gRPC sync stream.
 This mode supports advanced targeting operators (fractional, semver, string comparisons)
 using the built-in evaluation engine.
+
+If the sync stream fails, the provider keeps evaluating the last flag configuration it received
+and `status()` returns `STALE` until the next successful sync.
+
 ```rust
 use open_feature_flagd::{CacheSettings, FlagdOptions, FlagdProvider, ResolverType};
 use open_feature::provider::FeatureProvider;

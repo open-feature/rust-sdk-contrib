@@ -181,6 +181,7 @@ impl GrpcStreamConnector {
                         delay.as_millis(),
                         e
                     );
+                    self.report_error(&e).await;
                     sleep(delay).await;
                     current_delay = (current_delay * 2).min(self.retry_backoff_max_ms);
                 }
@@ -243,7 +244,9 @@ impl GrpcStreamConnector {
         debug!("Invalidated cached channel");
     }
 
-    async fn start_stream(&self) -> Result<(), FlagdError> {
+    /// Runs one sync stream until the server closes it (`Ok`) or it fails (`Err`).
+    /// Every received message resets `retry_delay`.
+    async fn start_stream(&self, retry_delay: &mut u32) -> Result<(), FlagdError> {
         debug!("Starting sync stream connection to {}", self.target);
         let channel = self.get_or_create_channel().await?;
         debug!("Using authority: {:?}", self.authority);
@@ -257,32 +260,41 @@ impl GrpcStreamConnector {
             selector: self.selector.clone().unwrap_or_default(),
         });
         debug!("Sending sync request with selector: {:?}", self.selector);
-        match client.sync_flags(request).await {
-            Ok(response) => {
-                let mut stream = response.into_inner();
-                while let Ok(Some(msg)) = stream.message().await {
-                    if self.shutdown.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    debug!(
-                        "Received flag configuration update: {} bytes",
-                        msg.flag_configuration.len()
-                    );
-                    self.sender
-                        .send(QueuePayload {
-                            payload_type: QueuePayloadType::Data,
-                            flag_data: msg.flag_configuration,
-                            metadata: msg.sync_context.map(prost_struct_to_json_map),
-                        })
-                        .await?;
-                }
-                Ok(())
+        let mut stream = client
+            .sync_flags(request)
+            .await
+            .map_err(sync_error)?
+            .into_inner();
+        while let Some(msg) = stream.message().await.map_err(sync_error)? {
+            if self.shutdown.load(Ordering::Relaxed) {
+                break;
             }
-            Err(status) => {
-                error!("Error in sync stream: {}", status);
-                Ok(())
-            }
+            debug!(
+                "Received flag configuration update: {} bytes",
+                msg.flag_configuration.len()
+            );
+            *retry_delay = self.retry_backoff_ms;
+            self.sender
+                .send(QueuePayload {
+                    payload_type: QueuePayloadType::Data,
+                    flag_data: msg.flag_configuration,
+                    metadata: msg.sync_context.map(prost_struct_to_json_map),
+                })
+                .await?;
         }
+        Ok(())
+    }
+
+    /// Tells the flag store that the flags may be out of date
+    async fn report_error(&self, error: &FlagdError) {
+        let _ = self
+            .sender
+            .send(QueuePayload {
+                payload_type: QueuePayloadType::Error,
+                flag_data: error.to_string(),
+                metadata: None,
+            })
+            .await;
     }
 
     // New helper that continuously attempts to keep the stream alive
@@ -294,7 +306,7 @@ impl GrpcStreamConnector {
                 break;
             }
 
-            match self.start_stream().await {
+            match self.start_stream(&mut current_delay).await {
                 Ok(_) => {
                     // Stream ended gracefully - invalidate channel and reconnect
                     debug!("Sync stream ended; invalidating channel and reconnecting");
@@ -308,6 +320,7 @@ impl GrpcStreamConnector {
                         e, current_delay
                     );
                     self.invalidate_channel().await;
+                    self.report_error(&e).await;
                 }
             }
             sleep(Duration::from_millis(current_delay as u64)).await;
@@ -315,6 +328,10 @@ impl GrpcStreamConnector {
             current_delay = (current_delay * 2).min(self.retry_backoff_max_ms);
         }
     }
+}
+
+fn sync_error(status: tonic::Status) -> FlagdError {
+    FlagdError::Sync(status.to_string())
 }
 
 fn prost_struct_to_json_map(
@@ -363,6 +380,10 @@ impl Connector for GrpcStreamConnector {
 
     fn get_stream(&self) -> Arc<Mutex<Option<Receiver<QueuePayload>>>> {
         self.stream.clone()
+    }
+
+    fn retries_after_error(&self) -> bool {
+        true
     }
 
     async fn shutdown(&self) -> Result<(), FlagdError> {

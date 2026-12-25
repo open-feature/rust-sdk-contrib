@@ -46,4 +46,12 @@ pub trait Connector: Send + Sync {
 
     /// Get the stream of payloads from this connector
     fn get_stream(&self) -> Arc<Mutex<Option<Receiver<QueuePayload>>>>;
+
+    /// Whether the connector keeps trying on its own after an error payload.
+    ///
+    /// If so, an error during initialization is not final: the store waits for data until its
+    /// initialization deadline.
+    fn retries_after_error(&self) -> bool {
+        false
+    }
 }

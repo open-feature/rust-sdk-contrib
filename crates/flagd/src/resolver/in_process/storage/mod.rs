@@ -10,8 +10,12 @@ use crate::resolver::in_process::model::flag_parser::FlagParser;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::RwLock;
+use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::{RwLock, watch};
+use tokio::time::{Instant, timeout_at};
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// State of the flag storage
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -57,11 +61,31 @@ pub struct StorageQueryResult {
     pub sync_metadata: HashMap<String, serde_json::Value>,
 }
 
+/// Records the current storage state and announces its changes
+#[derive(Clone)]
+struct StatePublisher {
+    current: Arc<watch::Sender<StorageState>>,
+    changes: Sender<StorageStateChange>,
+}
+
+impl StatePublisher {
+    /// Never waits for room in `changes`, because nothing reads it when caching is off. Only the
+    /// first of consecutive failures is queued, so a full queue always holds an update that
+    /// clears the cache.
+    fn publish(&self, change: StorageStateChange) {
+        let state = change.storage_state;
+        if state == StorageState::Ok || *self.current.borrow() == StorageState::Ok {
+            let _ = self.changes.try_send(change);
+        }
+        self.current.send_replace(state);
+    }
+}
+
 pub struct FlagStore {
     flags: Arc<RwLock<HashMap<String, FeatureFlag>>>,
     flag_set_metadata: Arc<RwLock<HashMap<String, serde_json::Value>>>,
     sync_metadata: Arc<RwLock<HashMap<String, serde_json::Value>>>,
-    state_sender: Sender<StorageStateChange>,
+    state: StatePublisher,
     connector: Arc<dyn Connector>,
     shutdown: Arc<AtomicBool>,
 }
@@ -75,7 +99,10 @@ impl FlagStore {
                 flags: Arc::new(RwLock::new(HashMap::new())),
                 flag_set_metadata: Arc::new(RwLock::new(HashMap::new())),
                 sync_metadata: Arc::new(RwLock::new(HashMap::new())),
-                state_sender,
+                state: StatePublisher {
+                    current: Arc::new(watch::Sender::new(StorageState::default())),
+                    changes: state_sender,
+                },
                 connector,
                 shutdown: Arc::new(AtomicBool::new(false)),
             },
@@ -93,9 +120,7 @@ impl FlagStore {
         debug!("Waiting for initial sync message");
 
         if let Some(receiver_ref) = receiver.as_mut() {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), receiver_ref.recv())
-                .await?
-            {
+            match self.receive_initial_payload(receiver_ref).await? {
                 Some(payload) => {
                     debug!("Received initial sync message");
                     match payload.payload_type {
@@ -114,14 +139,11 @@ impl FlagStore {
                             debug!("Successfully parsed {} flags", flags_write.len());
 
                             // Send initial state change so FileResolver knows init completed
-                            let _ = self
-                                .state_sender
-                                .send(StorageStateChange {
-                                    storage_state: StorageState::Ok,
-                                    changed_flags_keys: flag_keys,
-                                    sync_metadata,
-                                })
-                                .await;
+                            self.state.publish(StorageStateChange {
+                                storage_state: StorageState::Ok,
+                                changed_flags_keys: flag_keys,
+                                sync_metadata,
+                            });
                         }
                         QueuePayloadType::Error => {
                             error!("Error in initial sync: {}", payload.flag_data);
@@ -144,6 +166,40 @@ impl FlagStore {
         // Start continuous stream processing
         self.start_stream_listener().await;
         Ok(())
+    }
+
+    /// Waits for the payload that decides the initialization. Errors only decide it when the
+    /// connector does not retry.
+    async fn receive_initial_payload(
+        &self,
+        receiver: &mut Receiver<QueuePayload>,
+    ) -> Result<Option<QueuePayload>, FlagdError> {
+        let deadline = Instant::now() + INIT_TIMEOUT;
+        let mut last_error = None;
+        loop {
+            match timeout_at(deadline, receiver.recv()).await {
+                Ok(Some(payload))
+                    if payload.payload_type == QueuePayloadType::Error
+                        && self.connector.retries_after_error() =>
+                {
+                    last_error = Some(payload.flag_data);
+                }
+                Ok(payload) => return Ok(payload),
+                Err(elapsed) => {
+                    return Err(match last_error {
+                        Some(error) => {
+                            FlagdError::Timeout(format!("{elapsed}, last error: {error}"))
+                        }
+                        None => elapsed.into(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Current state of the storage
+    pub fn state(&self) -> StorageState {
+        *self.state.current.borrow()
     }
 
     pub async fn shutdown(&self) -> Result<(), FlagdError> {
@@ -198,7 +254,7 @@ impl FlagStore {
         let flags = self.flags.clone();
         let metadata = self.flag_set_metadata.clone();
         let sync_metadata = self.sync_metadata.clone();
-        let sender = self.state_sender.clone();
+        let state = self.state.clone();
         let stream = self.connector.get_stream();
         let shutdown = self.shutdown.clone();
 
@@ -238,35 +294,27 @@ impl FlagStore {
                                         flags_write.len()
                                     );
 
-                                    let _ = sender
-                                        .send(StorageStateChange {
-                                            storage_state: StorageState::Ok,
-                                            changed_flags_keys: changed_keys,
-                                            sync_metadata: payload_sync_metadata,
-                                        })
-                                        .await;
+                                    state.publish(StorageStateChange {
+                                        storage_state: StorageState::Ok,
+                                        changed_flags_keys: changed_keys,
+                                        sync_metadata: payload_sync_metadata,
+                                    });
                                 }
                                 Err(e) => {
                                     warn!("Failed to parse flag data: {}", e);
-                                    let _ = sender
-                                        .send(StorageStateChange {
-                                            storage_state: StorageState::Error,
-                                            changed_flags_keys: vec![],
-                                            sync_metadata: HashMap::new(),
-                                        })
-                                        .await;
+                                    state.publish(StorageStateChange {
+                                        storage_state: StorageState::Error,
+                                        ..Default::default()
+                                    });
                                 }
                             }
                         }
                         QueuePayloadType::Error => {
                             error!("Received error from connector: {}", payload.flag_data);
-                            let _ = sender
-                                .send(StorageStateChange {
-                                    storage_state: StorageState::Error,
-                                    changed_flags_keys: vec![],
-                                    sync_metadata: HashMap::new(),
-                                })
-                                .await;
+                            state.publish(StorageStateChange {
+                                storage_state: StorageState::Stale,
+                                ..Default::default()
+                            });
                         }
                     }
                 }
@@ -361,6 +409,32 @@ mod tests {
         assert!(changed.contains(&"flag3".to_string())); // Removed
         assert!(changed.contains(&"flag4".to_string())); // Added
         assert!(!changed.contains(&"flag1".to_string())); // Unchanged
+    }
+
+    #[test]
+    fn test_recovery_is_announced_after_many_failures() {
+        let (changes, mut receiver) = channel(10);
+        let publisher = StatePublisher {
+            current: Arc::new(watch::Sender::new(StorageState::Ok)),
+            changes,
+        };
+        let publish = |storage_state| {
+            publisher.publish(StorageStateChange {
+                storage_state,
+                ..Default::default()
+            })
+        };
+
+        for _ in 0..20 {
+            publish(StorageState::Error);
+            publish(StorageState::Stale);
+        }
+        publish(StorageState::Ok);
+
+        let announced: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|change| change.storage_state)
+            .collect();
+        assert_eq!(announced, [StorageState::Error, StorageState::Ok]);
     }
 
     #[test]
