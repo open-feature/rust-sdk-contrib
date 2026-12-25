@@ -3,13 +3,14 @@ use super::feature_flag::ParsingResult;
 use crate::error::FlagdEvaluationError;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use tracing::warn;
 
 pub struct FlagParser;
 
 impl FlagParser {
     pub fn parse_string(configuration: &str) -> Result<ParsingResult, FlagdEvaluationError> {
         let mut value: Value = serde_json::from_str(configuration)?;
-        Self::transpose_evaluator_refs(&mut value)?;
+        let broken_refs = Self::transpose_evaluator_refs(&mut value);
 
         let obj = value
             .as_object()
@@ -34,7 +35,10 @@ impl FlagParser {
         for (key, value) in flags {
             // Deserializing compiles the targeting rule; a rule that fails to
             // compile is kept as TargetingState::Invalid.
-            let flag: FeatureFlag = serde_json::from_value(value.clone())?;
+            let mut flag: FeatureFlag = serde_json::from_value(value.clone())?;
+            if let Some(error) = broken_refs.get(key) {
+                flag.invalidate_targeting(error.to_string());
+            }
             flag_map.insert(key.clone(), flag);
         }
 
@@ -44,7 +48,13 @@ impl FlagParser {
         })
     }
 
-    fn transpose_evaluator_refs(configuration: &mut Value) -> Result<(), FlagdEvaluationError> {
+    /// Replaces the evaluator references in the targeting rules. A flag whose references can't be
+    /// resolved keeps its rule as configured and is returned with the error, so that it doesn't
+    /// affect the other flags.
+    fn transpose_evaluator_refs(
+        configuration: &mut Value,
+    ) -> HashMap<String, FlagdEvaluationError> {
+        let mut broken = HashMap::new();
         let evaluators = configuration
             .get("$evaluators")
             .and_then(Value::as_object)
@@ -55,16 +65,23 @@ impl FlagParser {
             .get_mut("flags")
             .and_then(Value::as_object_mut)
         else {
-            return Ok(());
+            return broken;
         };
 
-        for flag in flags.values_mut() {
+        for (key, flag) in flags {
             if let Some(targeting) = flag.get_mut("targeting") {
-                Self::resolve_refs(targeting, &evaluators, &mut Vec::new())?;
+                let mut resolved = targeting.clone();
+                match Self::resolve_refs(&mut resolved, &evaluators, &mut Vec::new()) {
+                    Ok(()) => *targeting = resolved,
+                    Err(error) => {
+                        warn!("Targeting of flag '{}' can't be used: {}", key, error);
+                        broken.insert(key.clone(), error);
+                    }
+                }
             }
         }
 
-        Ok(())
+        broken
     }
 
     fn resolve_refs(

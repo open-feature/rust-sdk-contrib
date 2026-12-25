@@ -30,8 +30,8 @@ pub enum TargetingState {
     Static,
     /// A rule compiled and ready to evaluate.
     Compiled(CompiledTargeting),
-    /// A rule that failed to compile, with the error message. Evaluating
-    /// the flag is a parse error.
+    /// A rule that failed to compile or refers to an evaluator that can't be
+    /// resolved, with the error message. Evaluating the flag is a parse error.
     Invalid(String),
 }
 
@@ -99,6 +99,11 @@ impl FeatureFlag {
     pub fn set_targeting(&mut self, targeting: Option<serde_json::Value>) {
         self.targeting_state = compile_targeting(targeting.as_ref());
         self.targeting = targeting;
+    }
+
+    /// Marks the targeting rule as unusable, so that evaluating the flag is a parse error.
+    pub(super) fn invalidate_targeting(&mut self, message: String) {
+        self.targeting_state = TargetingState::Invalid(message);
     }
 
     /// The compiled targeting rule, compiled once when the flag was created.
