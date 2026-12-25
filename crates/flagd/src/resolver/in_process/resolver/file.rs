@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::debug;
 
-use super::common::{enrich_context, evaluate_targeting, resolve_metadata};
+use super::common::{enrich_context, evaluate_targeting, resolve_metadata, struct_value};
 
 pub struct FileResolver {
     store: Arc<FlagStore>,
@@ -216,34 +216,7 @@ impl FeatureProvider for FileResolver {
         flag_key: &str,
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<StructValue>, EvaluationError> {
-        self.resolve_value(
-            flag_key,
-            context,
-            |v| {
-                v.as_object().map(|obj| {
-                    let fields = obj
-                        .iter()
-                        .map(|(k, v)| {
-                            let value = match v {
-                                serde_json::Value::String(s) => Value::String(s.clone()),
-                                serde_json::Value::Number(n) => {
-                                    if n.is_i64() {
-                                        Value::Int(n.as_i64().unwrap())
-                                    } else {
-                                        Value::Float(n.as_f64().unwrap())
-                                    }
-                                }
-                                serde_json::Value::Bool(b) => Value::Bool(*b),
-                                _ => Value::String(v.to_string()),
-                            };
-                            (k.clone(), value)
-                        })
-                        .collect();
-                    StructValue { fields }
-                })
-            },
-            "struct",
-        )
-        .await
+        self.resolve_value(flag_key, context, struct_value, "struct")
+            .await
     }
 }

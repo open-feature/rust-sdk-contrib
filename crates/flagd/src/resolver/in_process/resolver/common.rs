@@ -4,7 +4,7 @@ use crate::resolver::in_process::targeting::Operator;
 use flagd_evaluation_engine::{FeatureFlag, FlagdEvaluationError, TargetingState};
 use open_feature::{
     EvaluationContext, EvaluationContextFieldValue, EvaluationError, EvaluationErrorCode,
-    EvaluationReason, FlagMetadata, FlagMetadataValue,
+    EvaluationReason, FlagMetadata, FlagMetadataValue, StructValue, Value,
 };
 use serde_json::Value as JsonValue;
 
@@ -105,6 +105,31 @@ pub(super) fn resolve_metadata(
         None
     } else {
         Some(metadata)
+    }
+}
+
+/// Converts the JSON object of a variant, with the objects and arrays nested in it.
+pub(super) fn struct_value(value: &JsonValue) -> Option<StructValue> {
+    value.as_object().map(|object| StructValue {
+        fields: object
+            .iter()
+            .map(|(key, value)| (key.clone(), feature_value(value)))
+            .collect(),
+    })
+}
+
+fn feature_value(value: &JsonValue) -> Value {
+    match value {
+        JsonValue::Bool(value) => Value::Bool(*value),
+        JsonValue::Number(value) => match value.as_i64() {
+            Some(value) => Value::Int(value),
+            None => Value::Float(value.as_f64().unwrap_or_default()),
+        },
+        JsonValue::String(value) => Value::String(value.clone()),
+        JsonValue::Array(values) => Value::Array(values.iter().map(feature_value).collect()),
+        JsonValue::Object(_) => Value::Struct(struct_value(value).unwrap_or_default()),
+        // OpenFeature has no null, the other resolvers return an empty string as well
+        JsonValue::Null => Value::String(String::new()),
     }
 }
 

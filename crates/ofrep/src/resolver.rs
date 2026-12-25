@@ -417,12 +417,41 @@ fn context_to_json(context: &EvaluationContext) -> serde_json::Value {
                 }
             }
             EvaluationContextFieldValue::DateTime(dt) => serde_json::Value::String(dt.to_string()),
-            EvaluationContextFieldValue::Struct(s) => serde_json::Value::String(format!("{s:?}")),
+            EvaluationContextFieldValue::Struct(s) => {
+                if let Some(struct_value) = s.downcast_ref::<StructValue>() {
+                    struct_value_to_json(struct_value)
+                } else if let Some(value) = s.downcast_ref::<Value>() {
+                    value_to_json(value)
+                } else {
+                    // Any other type can't be read
+                    serde_json::Value::Object(serde_json::Map::new())
+                }
+            }
         };
         fields.insert(key.clone(), json_value);
     }
 
     serde_json::Value::Object(fields)
+}
+
+fn struct_value_to_json(struct_value: &StructValue) -> serde_json::Value {
+    struct_value
+        .fields
+        .iter()
+        .map(|(key, value)| (key.clone(), value_to_json(value)))
+        .collect()
+}
+
+fn value_to_json(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Int(i) => serde_json::Value::Number((*i).into()),
+        // JSON has no NaN or infinity, `From` writes them as null
+        Value::Float(f) => serde_json::Value::from(*f),
+        Value::String(s) => serde_json::Value::String(s.clone()),
+        Value::Array(values) => values.iter().map(value_to_json).collect(),
+        Value::Struct(struct_value) => struct_value_to_json(struct_value),
+    }
 }
 
 /// Trait for converting JSON values into OpenFeature values
@@ -667,6 +696,26 @@ mod tests {
 
         assert_eq!(result.variant, Some("object1".to_string()));
         assert_eq!(result.reason, Some(open_feature::EvaluationReason::Static));
+    }
+
+    #[test]
+    fn test_nested_context_is_sent_as_json() {
+        let org = StructValue::default()
+            .with_field("plan", "pro")
+            .with_field("limits", StructValue::default().with_field("seats", 5))
+            .with_field(
+                "regions",
+                Value::Array(vec![Value::String("eu".to_string())]),
+            );
+        let context = EvaluationContext::default().with_custom_field(
+            "org",
+            EvaluationContextFieldValue::Struct(std::sync::Arc::new(org)),
+        );
+
+        assert_eq!(
+            context_to_json(&context),
+            json!({"org": {"plan": "pro", "limits": {"seats": 5}, "regions": ["eu"]}})
+        );
     }
 
     #[test(tokio::test)]

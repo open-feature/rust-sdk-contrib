@@ -595,14 +595,54 @@ pub(crate) fn convert_context(context: &EvaluationContext) -> Option<prost_types
             EvaluationContextFieldValue::DateTime(dt) => prost_types::Value {
                 kind: Some(prost_types::value::Kind::StringValue(dt.to_string())),
             },
-            EvaluationContextFieldValue::Struct(s) => prost_types::Value {
-                kind: Some(prost_types::value::Kind::StringValue(format!("{:?}", s))),
-            },
+            EvaluationContextFieldValue::Struct(s) => {
+                if let Some(struct_value) = s.downcast_ref::<StructValue>() {
+                    convert_struct_value_to_proto(struct_value)
+                } else if let Some(value) = s.downcast_ref::<Value>() {
+                    convert_value_to_proto(value)
+                } else {
+                    // Any other type can't be read, in-process evaluation sees an empty object too
+                    convert_struct_value_to_proto(&StructValue::default())
+                }
+            }
         };
         fields.insert(key.clone(), prost_value);
     }
 
     Some(prost_types::Struct { fields })
+}
+
+#[cfg(feature = "rpc")]
+fn convert_struct_value_to_proto(struct_value: &StructValue) -> prost_types::Value {
+    let fields = struct_value
+        .fields
+        .iter()
+        .map(|(key, value)| (key.clone(), convert_value_to_proto(value)))
+        .collect();
+
+    prost_types::Value {
+        kind: Some(prost_types::value::Kind::StructValue(prost_types::Struct {
+            fields,
+        })),
+    }
+}
+
+#[cfg(feature = "rpc")]
+fn convert_value_to_proto(value: &Value) -> prost_types::Value {
+    use prost_types::value::Kind;
+
+    let kind = match value {
+        Value::Bool(b) => Kind::BoolValue(*b),
+        Value::Int(i) => Kind::NumberValue(*i as f64),
+        Value::Float(f) => Kind::NumberValue(*f),
+        Value::String(s) => Kind::StringValue(s.clone()),
+        Value::Array(values) => Kind::ListValue(prost_types::ListValue {
+            values: values.iter().map(convert_value_to_proto).collect(),
+        }),
+        Value::Struct(struct_value) => return convert_struct_value_to_proto(struct_value),
+    };
+
+    prost_types::Value { kind: Some(kind) }
 }
 
 #[cfg(feature = "rpc")]
@@ -612,22 +652,29 @@ pub(crate) fn convert_proto_struct_to_struct_value(
     let fields = proto_struct
         .fields
         .into_iter()
-        .map(|(key, value)| {
-            (
-                key,
-                match value.kind.unwrap() {
-                    prost_types::value::Kind::NullValue(_) => Value::String(String::new()),
-                    prost_types::value::Kind::NumberValue(n) => Value::Float(n),
-                    prost_types::value::Kind::StringValue(s) => Value::String(s),
-                    prost_types::value::Kind::BoolValue(b) => Value::Bool(b),
-                    prost_types::value::Kind::StructValue(s) => Value::String(format!("{:?}", s)),
-                    prost_types::value::Kind::ListValue(l) => Value::String(format!("{:?}", l)),
-                },
-            )
-        })
+        .map(|(key, value)| (key, convert_proto_value_to_value(value)))
         .collect();
 
     StructValue { fields }
+}
+
+#[cfg(feature = "rpc")]
+fn convert_proto_value_to_value(value: prost_types::Value) -> Value {
+    use prost_types::value::Kind;
+
+    match value.kind {
+        Some(Kind::NullValue(_)) | None => Value::String(String::new()),
+        Some(Kind::NumberValue(n)) => Value::Float(n),
+        Some(Kind::StringValue(s)) => Value::String(s),
+        Some(Kind::BoolValue(b)) => Value::Bool(b),
+        Some(Kind::StructValue(s)) => Value::Struct(convert_proto_struct_to_struct_value(s)),
+        Some(Kind::ListValue(l)) => Value::Array(
+            l.values
+                .into_iter()
+                .map(convert_proto_value_to_value)
+                .collect(),
+        ),
+    }
 }
 
 impl FlagdProvider {
@@ -838,5 +885,30 @@ mod tests {
 
             assert_eq!(should_cache(&result), expected, "{name}");
         }
+    }
+
+    #[cfg(feature = "rpc")]
+    #[test]
+    fn nested_values_survive_the_rpc_conversion() {
+        let org = StructValue::default()
+            .with_field("plan", "pro")
+            .with_field("limits", StructValue::default().with_field("seats", 5.0))
+            .with_field(
+                "regions",
+                Value::Array(vec![Value::String("eu".to_string()), Value::Bool(true)]),
+            );
+        let context = EvaluationContext::default().with_custom_field(
+            "org",
+            EvaluationContextFieldValue::Struct(Arc::new(org.clone())),
+        );
+
+        let mut sent = convert_context(&context).unwrap();
+        let Some(prost_types::value::Kind::StructValue(sent)) =
+            sent.fields.remove("org").unwrap().kind
+        else {
+            panic!("org is not sent as an object");
+        };
+
+        assert_eq!(convert_proto_struct_to_struct_value(sent), org);
     }
 }

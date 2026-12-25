@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::debug;
 
-use super::common::{enrich_context, evaluate_targeting, resolve_metadata};
+use super::common::{enrich_context, evaluate_targeting, resolve_metadata, struct_value};
 
 use crate::resolver::in_process::storage::GrpcStreamConnector;
 use crate::resolver::in_process::{FlagStore, StorageState, StorageStateChange};
@@ -320,35 +320,8 @@ impl FeatureProvider for InProcessResolver {
         flag_key: &str,
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<StructValue>, EvaluationError> {
-        self.resolve_value(
-            flag_key,
-            context,
-            |v| {
-                v.as_object().map(|obj| {
-                    let fields = obj
-                        .iter()
-                        .map(|(k, v)| {
-                            let value = match v {
-                                JsonValue::String(s) => Value::String(s.clone()),
-                                JsonValue::Number(n) => {
-                                    if n.is_i64() {
-                                        Value::Int(n.as_i64().unwrap())
-                                    } else {
-                                        Value::Float(n.as_f64().unwrap())
-                                    }
-                                }
-                                JsonValue::Bool(b) => Value::Bool(*b),
-                                _ => Value::String(v.to_string()),
-                            };
-                            (k.clone(), value)
-                        })
-                        .collect();
-                    StructValue { fields }
-                })
-            },
-            "struct",
-        )
-        .await
+        self.resolve_value(flag_key, context, struct_value, "struct")
+            .await
     }
 }
 
