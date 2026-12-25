@@ -311,13 +311,14 @@ impl GrpcStreamConnector {
                 break;
             }
 
-            if let Err(e) = self.start_stream(&mut current_delay).await {
-                // Error occurred - invalidate channel for fresh connection on retry
+            let result = self.start_stream(&mut current_delay).await;
+            // Stream ended - invalidate channel for fresh connection on retry
+            self.invalidate_channel().await;
+            if let Err(e) = result {
                 error!(
                     "Sync stream encountered error: {}. Retrying in {}ms",
                     e, current_delay
                 );
-                self.invalidate_channel().await;
                 self.report_error(&e).await;
             }
             sleep(Duration::from_millis(current_delay as u64)).await;
