@@ -47,6 +47,7 @@ impl From<tokio::time::error::Elapsed> for FlagdError {
     }
 }
 
+#[cfg(feature = "in-process")]
 impl From<flagd_evaluation_engine::error::FlagdEvaluationError> for FlagdError {
     fn from(error: flagd_evaluation_engine::error::FlagdEvaluationError) -> Self {
         match error {
