@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use test_log::test;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
@@ -41,8 +40,6 @@ struct ScriptedSyncServer {
     script: Arc<Mutex<VecDeque<Reply>>>,
     /// Arrival time of each request.
     requests: Arc<Mutex<Vec<Instant>>>,
-    /// Stops accepting connections.
-    stop: Arc<Notify>,
 }
 
 impl ScriptedSyncServer {
@@ -51,17 +48,13 @@ impl ScriptedSyncServer {
         let server = Self {
             script: Arc::new(Mutex::new(script.into_iter().collect())),
             requests: Arc::default(),
-            stop: Arc::default(),
         };
-        let stop = server.stop.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(
             Server::builder()
                 .add_service(FlagSyncServiceServer::new(server.clone()))
-                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
-                    stop.notified().await
-                }),
+                .serve_with_incoming(TcpListenerStream::new(listener)),
         );
         (server, port)
     }
@@ -193,20 +186,15 @@ async fn next_sync_after_errors_makes_the_provider_ready() {
 }
 
 #[test(tokio::test)]
-async fn unreachable_server_after_a_clean_close_makes_the_provider_stale() {
-    let (server, port) = ScriptedSyncServer::start([Reply::Close(vec![config("on")])]).await;
-    let provider = FlagdProvider::new(FlagdOptions {
-        retry_backoff_ms: 500,
-        ..options(port)
-    })
-    .await
-    .unwrap();
-    server.stop.notify_one();
+async fn clean_close_makes_the_provider_stale() {
+    let (_server, port) = ScriptedSyncServer::start([Reply::Close(vec![config("on")])]).await;
+    let provider = FlagdProvider::new(options(port)).await.unwrap();
 
     wait_until("the provider is stale", async || {
         provider.status() == ProviderStatus::STALE
     })
     .await;
+    assert!(flag_value(&provider).await, "keeps the last known flags");
 }
 
 #[test(tokio::test)]
@@ -289,6 +277,20 @@ async fn backoff_grows_across_errors_and_resets_after_a_sync() {
     let gaps = server.gaps();
     assert!(gaps[4] >= Duration::from_millis(320), "{gaps:?}");
     assert!(gaps[5] < Duration::from_millis(320), "{gaps:?}");
+}
+
+#[test(tokio::test)]
+async fn backoff_grows_across_clean_closes_without_a_sync() {
+    // 20, 40, 80, 160 and 320 ms of backoff
+    let closes = std::iter::repeat_with(|| Reply::Close(vec![])).take(5);
+    let (server, port) =
+        ScriptedSyncServer::start(closes.chain([Reply::Open(vec![config("on")])])).await;
+
+    let provider = FlagdProvider::new(options(port)).await.unwrap();
+
+    assert_eq!(provider.status(), ProviderStatus::Ready);
+    let gaps = server.gaps();
+    assert!(gaps[4] >= Duration::from_millis(320), "{gaps:?}");
 }
 
 #[test(tokio::test)]

@@ -244,8 +244,8 @@ impl GrpcStreamConnector {
         debug!("Invalidated cached channel");
     }
 
-    /// Runs one sync stream until the server closes it (`Ok`) or it fails (`Err`).
-    /// Every received message resets `retry_delay`.
+    /// Runs one sync stream. Returns `Ok` only on shutdown. A stream that the server closes is an
+    /// error, like one that fails. Every received message resets `retry_delay`.
     async fn start_stream(&self, retry_delay: &mut u32) -> Result<(), FlagdError> {
         debug!("Starting sync stream connection to {}", self.target);
         let channel = self.get_or_create_channel().await?;
@@ -282,7 +282,12 @@ impl GrpcStreamConnector {
                 })
                 .await?;
         }
-        Ok(())
+        if self.shutdown.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        Err(FlagdError::Sync(
+            "the server closed the sync stream".to_string(),
+        ))
     }
 
     /// Tells the flag store that the flags may be out of date
@@ -306,22 +311,14 @@ impl GrpcStreamConnector {
                 break;
             }
 
-            match self.start_stream(&mut current_delay).await {
-                Ok(_) => {
-                    // Stream ended gracefully - invalidate channel and reconnect
-                    debug!("Sync stream ended; invalidating channel and reconnecting");
-                    self.invalidate_channel().await;
-                    current_delay = self.retry_backoff_ms; // Reset backoff on graceful close
-                }
-                Err(e) => {
-                    // Error occurred - invalidate channel for fresh connection on retry
-                    error!(
-                        "Sync stream encountered error: {}. Retrying in {}ms",
-                        e, current_delay
-                    );
-                    self.invalidate_channel().await;
-                    self.report_error(&e).await;
-                }
+            if let Err(e) = self.start_stream(&mut current_delay).await {
+                // Error occurred - invalidate channel for fresh connection on retry
+                error!(
+                    "Sync stream encountered error: {}. Retrying in {}ms",
+                    e, current_delay
+                );
+                self.invalidate_channel().await;
+                self.report_error(&e).await;
             }
             sleep(Duration::from_millis(current_delay as u64)).await;
             // Exponential backoff: double delay until max backoff is reached.

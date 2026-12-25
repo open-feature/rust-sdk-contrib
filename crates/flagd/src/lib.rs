@@ -141,8 +141,8 @@
 //! This mode supports advanced targeting operators (fractional, semver, string comparisons)
 //! using the built-in evaluation engine.
 //!
-//! If the sync stream fails, the provider keeps evaluating the last flag configuration it received
-//! and `status()` returns `STALE` until the next successful sync.
+//! If the sync stream fails or the server closes it, the provider keeps evaluating the last flag
+//! configuration it received and `status()` returns `STALE` until the next successful sync.
 //!
 //! ```rust,no_run
 //! use open_feature_flagd::{CacheSettings, FlagdOptions, FlagdProvider, ResolverType};
