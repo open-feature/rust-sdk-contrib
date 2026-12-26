@@ -4,7 +4,9 @@ use crate::resolver::in_process::targeting::Operator;
 use crate::{CacheService, FlagdOptions};
 use async_trait::async_trait;
 use open_feature::Value as OpenFeatureValue;
-use open_feature::provider::{FeatureProvider, ProviderMetadata, ResolutionDetails};
+use open_feature::provider::{
+    FeatureProvider, ProviderMetadata, ProviderStatus, ResolutionDetails,
+};
 use open_feature::{EvaluationContext, EvaluationError, EvaluationErrorCode, StructValue, Value};
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
@@ -270,6 +272,14 @@ impl InProcessResolver {
 
 #[async_trait]
 impl FeatureProvider for InProcessResolver {
+    fn status(&self) -> ProviderStatus {
+        match self.store.state() {
+            StorageState::Ok => ProviderStatus::Ready,
+            StorageState::Stale => ProviderStatus::STALE,
+            StorageState::Error => ProviderStatus::Error,
+        }
+    }
+
     fn metadata(&self) -> &ProviderMetadata {
         &self.metadata
     }

@@ -140,6 +140,10 @@
 //! In-process evaluation is performed locally. Flag configurations are sourced via gRPC sync stream.
 //! This mode supports advanced targeting operators (fractional, semver, string comparisons)
 //! using the built-in evaluation engine.
+//!
+//! If the sync stream fails or the server closes it, the provider keeps evaluating the last flag
+//! configuration it received and `status()` returns `STALE` until the next successful sync.
+//!
 //! ```rust,no_run
 //! use open_feature_flagd::{CacheSettings, FlagdOptions, FlagdProvider, ResolverType};
 //! use open_feature::provider::FeatureProvider;
@@ -227,7 +231,9 @@ use crate::resolver::in_process::resolver::{FileResolver, InProcessResolver};
 use async_trait::async_trait;
 #[cfg(feature = "rpc")]
 use open_feature::EvaluationContextFieldValue;
-use open_feature::provider::{FeatureProvider, ProviderMetadata, ResolutionDetails};
+use open_feature::provider::{
+    FeatureProvider, ProviderMetadata, ProviderStatus, ResolutionDetails,
+};
 use open_feature::{EvaluationContext, EvaluationError, EvaluationReason, StructValue, Value};
 #[cfg(feature = "rest")]
 use resolver::rest::RestResolver;
@@ -668,6 +674,10 @@ impl FlagdProvider {
 
 #[async_trait]
 impl FeatureProvider for FlagdProvider {
+    fn status(&self) -> ProviderStatus {
+        self.provider.status()
+    }
+
     fn metadata(&self) -> &ProviderMetadata {
         self.provider.metadata()
     }
