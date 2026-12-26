@@ -38,13 +38,17 @@
 //! ## Cargo Features
 //!
 //! This crate uses cargo features to allow clients to include only the evaluation modes they need,
-//! keeping the dependency footprint minimal. By default, all features are enabled.
+//! keeping the dependency footprint minimal. By default, all evaluation modes are enabled.
 //!
 //! | Feature | Description | Enabled by Default |
 //! |---------|-------------|-------------------|
 //! | `rpc` | gRPC-based remote evaluation via flagd service | ✅ |
 //! | `rest` | HTTP/OFREP-based remote evaluation | ✅ |
 //! | `in-process` | Local evaluation with embedded engine (includes File mode) | ✅ |
+//! | `tls-ring` | TLS for the gRPC connections of `rpc` and `in-process`, with ring | ✅ |
+//! | `tls-aws-lc` | The same with aws-lc-rs, for applications that already use it | |
+//!
+//! The gRPC modes need exactly one of the two `tls-*` features to connect with `tls: true`.
 //!
 //! ### Using Specific Features
 //!
@@ -52,16 +56,16 @@
 //!
 //! ```toml
 //! # Only RPC evaluation
-//! open-feature-flagd = { version = "0.0.8", default-features = false, features = ["rpc"] }
+//! open-feature-flagd = { version = "0.0.8", default-features = false, features = ["rpc", "tls-ring"] }
 //!
 //! # Only REST evaluation (lightweight, no gRPC dependencies)
 //! open-feature-flagd = { version = "0.0.8", default-features = false, features = ["rest"] }
 //!
 //! # Only in-process/file evaluation
-//! open-feature-flagd = { version = "0.0.8", default-features = false, features = ["in-process"] }
+//! open-feature-flagd = { version = "0.0.8", default-features = false, features = ["in-process", "tls-ring"] }
 //!
 //! # RPC and REST (no local evaluation engine)
-//! open-feature-flagd = { version = "0.0.8", default-features = false, features = ["rpc", "rest"] }
+//! open-feature-flagd = { version = "0.0.8", default-features = false, features = ["rpc", "rest", "tls-ring"] }
 //! ```
 //!
 //! Then integrate it into your application:

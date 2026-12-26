@@ -87,6 +87,11 @@ jobs:
       - name: Verify Minimum Supported Rust Versions
         run: cargo hack check --rust-version --workspace --all-features --exclude open-feature-contrib
 
+      # The other steps build flagd with its default features or all of them. Its README also offers
+      # every resolver on its own, so check each combination of the three.
+      - name: Check flagd feature combinations
+        run: cargo hack check -p open-feature-flagd --feature-powerset --include-features rpc,rest,in-process
+
   lint:
     runs-on: ubuntu-latest
 
