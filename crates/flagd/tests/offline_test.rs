@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use common::FLAGD_CONFIG;
 use open_feature::provider::FeatureProvider;
-use open_feature::{EvaluationContext, Value};
+use open_feature::{EvaluationContext, StructValue, Value};
 use open_feature_flagd::{FlagdOptions, FlagdProvider, ResolverType};
 use std::io::Write;
 use tempfile::NamedTempFile;
@@ -185,5 +185,44 @@ async fn test_file_resolver_requires_source_configuration() {
             || err_msg.contains("FLAGD_OFFLINE_FLAG_SOURCE_PATH"),
         "Error message should mention source_configuration or FLAGD_OFFLINE_FLAG_SOURCE_PATH, got: {}",
         err_msg
+    );
+}
+
+#[test(tokio::test)]
+async fn test_nested_object_flag() {
+    let mut temp_file = NamedTempFile::new().unwrap();
+    write!(
+        temp_file,
+        r#"{{"flags": {{"checkout": {{
+            "state": "ENABLED",
+            "variants": {{"v2": {{"theme": {{"color": "blue"}}, "steps": ["cart", 2], "banner": null}}}},
+            "defaultVariant": "v2"
+        }}}}}}"#
+    )
+    .unwrap();
+
+    let provider = FlagdProvider::new(FlagdOptions {
+        source_configuration: Some(temp_file.path().to_str().unwrap().to_string()),
+        resolver_type: ResolverType::File,
+        cache_settings: None,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let result = provider
+        .resolve_struct_value("checkout", &EvaluationContext::default())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result.value,
+        StructValue::default()
+            .with_field("theme", StructValue::default().with_field("color", "blue"))
+            .with_field(
+                "steps",
+                Value::Array(vec![Value::String("cart".to_string()), Value::Int(2)])
+            )
+            .with_field("banner", "")
     );
 }
