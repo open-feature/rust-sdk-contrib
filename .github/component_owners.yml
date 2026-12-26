@@ -16,6 +16,8 @@ components:
   crates/flagsmith:
     - matthewelwell
     - zaimwa9
+  crates/aws-ssm:
+    - jeastham1993
 
 ignored-authors:
   - renovate-bot

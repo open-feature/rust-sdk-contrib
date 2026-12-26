@@ -11,6 +11,7 @@
     }
   ],
   "packages": {
+    "crates/aws-ssm": {},
     "crates/env-var": {},
     "crates/flagsmith": {},
     "crates/flipt": {}
