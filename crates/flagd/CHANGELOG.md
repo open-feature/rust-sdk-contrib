@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.5.0](https://github.com/open-feature/rust-sdk-contrib/compare/open-feature-flagd-v0.4.0...open-feature-flagd-v0.5.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* **ofrep:** add a request timeout and read OFREP_* environment variables ([#203](https://github.com/open-feature/rust-sdk-contrib/issues/203))
+
+### ✨ New Features
+
+* **ofrep:** add a request timeout and read OFREP_* environment variables ([#203](https://github.com/open-feature/rust-sdk-contrib/issues/203)) ([123213a](https://github.com/open-feature/rust-sdk-contrib/commit/123213a96e8af7604d89b3cd7b2547a0096b36fe))
+
+
+### 🧹 Chore
+
+* **deps:** update dependency crates/flagd/schemas to json/json-schema-v0.2.16 ([#213](https://github.com/open-feature/rust-sdk-contrib/issues/213)) ([da64f13](https://github.com/open-feature/rust-sdk-contrib/commit/da64f130213505fae287ad1cddabf6b401ad931d))
+* **deps:** update dependency crates/flagd/schemas to json/json-schema-v0.2.17 ([#216](https://github.com/open-feature/rust-sdk-contrib/issues/216)) ([831c03a](https://github.com/open-feature/rust-sdk-contrib/commit/831c03af1ed4b957f1b26c1a47907ff1f8420d41))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * open-feature-ofrep bumped from 0.1.3 to 0.2.0
+
 ## [0.4.0](https://github.com/open-feature/rust-sdk-contrib/compare/open-feature-flagd-v0.3.1...open-feature-flagd-v0.4.0) (2026-12-10)
 
 
