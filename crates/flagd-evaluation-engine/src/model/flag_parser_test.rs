@@ -39,26 +39,61 @@ fn parse_string_transposes_evaluator_refs() {
 }
 
 #[test]
-fn parse_string_rejects_missing_evaluator_refs() {
+fn parse_string_isolates_broken_evaluator_refs() {
     let config = r#"{
+        "$evaluators": {
+            "emailSuffix": { "ends_with": [{ "var": "email" }, "@example.com"] },
+            "nested": { "and": [{ "$ref": "unknown" }, true] },
+            "loop": { "!": [{ "$ref": "loop" }] }
+        },
         "flags": {
-            "my-flag": {
+            "valid": {
                 "state": "ENABLED",
-                "variants": {
-                    "variant-a": "a",
-                    "variant-b": "b"
-                },
-                "defaultVariant": "variant-b",
-                "targeting": {
-                    "if": [{ "$ref": "emailSuffix" }, "variant-a", "variant-b"]
-                }
+                "variants": { "on": true, "off": false },
+                "defaultVariant": "off",
+                "targeting": { "if": [{ "$ref": "emailSuffix" }, "on", "off"] }
+            },
+            "missing-ref": {
+                "state": "ENABLED",
+                "variants": { "on": true, "off": false },
+                "defaultVariant": "off",
+                "targeting": { "if": [{ "$ref": "unknown" }, "on", "off"] }
+            },
+            "missing-nested-ref": {
+                "state": "ENABLED",
+                "variants": { "on": true, "off": false },
+                "defaultVariant": "off",
+                "targeting": { "if": [{ "$ref": "nested" }, "on", "off"] }
+            },
+            "circular-ref": {
+                "state": "ENABLED",
+                "variants": { "on": true, "off": false },
+                "defaultVariant": "off",
+                "targeting": { "if": [{ "$ref": "loop" }, "on", "off"] }
             }
         }
     }"#;
 
-    let result = FlagParser::parse_string(config);
+    let result = FlagParser::parse_string(config).unwrap();
 
-    assert!(result.is_err());
+    assert!(matches!(
+        result.flags["valid"].targeting_state(),
+        TargetingState::Compiled(_)
+    ));
+    for (key, expected) in [
+        ("missing-ref", "'unknown' was not found"),
+        ("missing-nested-ref", "'unknown' was not found"),
+        ("circular-ref", "Circular evaluator reference"),
+    ] {
+        let TargetingState::Invalid(message) = result.flags[key].targeting_state() else {
+            panic!("{key}: {:?}", result.flags[key].targeting_state());
+        };
+        assert!(message.contains(expected), "{key}: {message}");
+    }
+    assert_eq!(
+        result.flags["missing-ref"].targeting().unwrap(),
+        &json!({ "if": [{ "$ref": "unknown" }, "on", "off"] })
+    );
 }
 
 #[test]

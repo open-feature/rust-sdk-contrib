@@ -105,9 +105,6 @@ fn targeting_flags() -> String {
         TESTING_FLAGS,
         &["timestamp-flag", "targeting-key-flag"],
     );
-    if let Some(flags) = root.get_mut("flags").and_then(|v| v.as_object_mut()) {
-        flags.remove("ref-to-nonexistent-evaluator-flag");
-    }
 
     serde_json::to_string(&root).unwrap()
 }
@@ -495,7 +492,6 @@ async fn targeting_test() {
             let has_tag = |name: &str| scenario.tags.iter().any(|t| t == name);
             !has_tag("fractional-v1")
                 && !has_tag("fractional-v2")
-                && !has_tag("non-existent-evaluator-ref")
                 && !has_tag("semver-edge-cases")
                 && !(has_tag("operator-errors") && has_tag("string"))
         })
