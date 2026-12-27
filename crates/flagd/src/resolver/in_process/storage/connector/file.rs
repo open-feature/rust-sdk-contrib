@@ -20,7 +20,8 @@ impl FileConnector {
     pub fn new(flag_source_path: impl Into<PathBuf>) -> Self {
         let (sender, receiver) = channel(100);
         Self {
-            flag_source_path: flag_source_path.into(),
+            // Gives a bare file name a parent directory that can be watched
+            flag_source_path: PathBuf::from(".").join(flag_source_path.into()),
             sender,
             stream: Arc::new(Mutex::new(Some(receiver))),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -259,5 +260,27 @@ mod tests {
             received_v2,
             "File connector did not receive updated content after file change"
         );
+    }
+
+    #[tokio::test]
+    async fn test_file_connector_watches_bare_file_name() {
+        let temp_file = NamedTempFile::new_in(".").unwrap();
+        let connector = FileConnector::new(temp_file.path().file_name().unwrap());
+        connector.init().await.unwrap();
+
+        std::fs::write(temp_file.path(), r#"{"flags": {"v2": {}}}"#).unwrap();
+
+        let stream = connector.get_stream();
+        let mut receiver = stream.lock().await;
+        let received_v2 = async {
+            while let Some(payload) = receiver.as_mut().unwrap().recv().await {
+                if payload.flag_data.contains("v2") {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), received_v2)
+            .await
+            .expect("File connector did not receive updated content after file change");
     }
 }
