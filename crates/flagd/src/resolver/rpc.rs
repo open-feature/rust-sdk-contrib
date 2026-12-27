@@ -43,25 +43,26 @@
 //! }
 //! ```
 
-#[allow(unused_imports)]
-use crate::flagd::evaluation::v2::EventStreamRequest;
+use crate::cache::{CachedResolution, should_cache};
 use crate::flagd::evaluation::v2::{
-    ResolveBooleanRequest, ResolveBooleanResponse, ResolveFloatRequest, ResolveFloatResponse,
-    ResolveIntRequest, ResolveIntResponse, ResolveObjectRequest, ResolveObjectResponse,
-    ResolveStringRequest, ResolveStringResponse, service_client::ServiceClient,
+    EventStreamRequest, ResolveBooleanRequest, ResolveBooleanResponse, ResolveFloatRequest,
+    ResolveFloatResponse, ResolveIntRequest, ResolveIntResponse, ResolveObjectRequest,
+    ResolveObjectResponse, ResolveStringRequest, ResolveStringResponse,
+    service_client::ServiceClient,
 };
-use crate::{FlagdOptions, convert_context, convert_proto_struct_to_struct_value};
+use crate::{CacheService, FlagdOptions, convert_context, convert_proto_struct_to_struct_value};
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 use open_feature::provider::{FeatureProvider, ProviderMetadata, ResolutionDetails};
 use open_feature::{
     EvaluationContext, EvaluationError, EvaluationErrorCode, EvaluationReason, FlagMetadata,
-    FlagMetadataValue, StructValue,
+    FlagMetadataValue, StructValue, Value,
 };
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::UnixStream;
+use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
@@ -119,9 +120,25 @@ fn code_default_error(flag_key: &str, reason: &str) -> EvaluationError {
     }
 }
 
+struct RpcCacheState {
+    active: bool,
+    epoch: u64,
+}
+
 pub struct RpcResolver {
     client: ClientType,
     metadata: OnceLock<ProviderMetadata>,
+    cache: Option<Arc<CacheService<CachedResolution>>>,
+    cache_state: Arc<Mutex<RpcCacheState>>,
+    event_stream_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for RpcResolver {
+    fn drop(&mut self) {
+        if let Some(handle) = self.event_stream_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl RpcResolver {
@@ -135,12 +152,59 @@ impl RpcResolver {
         let mut attempts = 0;
 
         loop {
-            match RpcResolver::establish_connection(options).await {
+            let unary_timeout = Some(Duration::from_millis(u64::from(options.deadline_ms)));
+            match RpcResolver::establish_connection(options, unary_timeout).await {
                 Ok(client) => {
                     debug!("Successfully established RPC connection");
+                    let cache = options
+                        .cache_settings
+                        .clone()
+                        .map(CacheService::new)
+                        .filter(CacheService::is_enabled)
+                        .map(Arc::new);
+                    let cache_state = Arc::new(Mutex::new(RpcCacheState {
+                        active: false,
+                        epoch: 0,
+                    }));
+                    let event_stream_task = if let Some(cache_ref) = &cache {
+                        // Event stream uses its own channel without the unary deadline_ms timeout
+                        // so long-lived streaming connections are not aborted every deadline_ms.
+                        let stream_client =
+                            RpcResolver::establish_connection(options, None).await.ok();
+                        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                        let handle = Self::spawn_event_stream(
+                            options.clone(),
+                            stream_client,
+                            Arc::clone(cache_ref),
+                            Arc::clone(&cache_state),
+                            ready_tx,
+                        );
+                        let wait_ms = u64::from(options.deadline_ms.max(100));
+                        match tokio::time::timeout(Duration::from_millis(wait_ms), ready_rx).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                debug!(
+                                    "RPC event stream readiness channel closed before provider_ready"
+                                );
+                            }
+                            Err(_) => {
+                                debug!(
+                                    wait_ms,
+                                    "timed out waiting for initial RPC event stream provider_ready; caching remains inactive until stream is ready"
+                                );
+                            }
+                        }
+                        Some(handle)
+                    } else {
+                        None
+                    };
+
                     return Ok(Self {
                         client,
                         metadata: OnceLock::new(),
+                        cache,
+                        cache_state,
+                        event_stream_task,
                     });
                 }
                 Err(e) => {
@@ -167,11 +231,16 @@ impl RpcResolver {
 
     async fn establish_connection(
         options: &FlagdOptions,
+        timeout: Option<Duration>,
     ) -> Result<ClientType, Box<dyn std::error::Error + Send + Sync>> {
         if let Some(socket_path) = &options.socket_path {
             debug!("Attempting Unix socket connection to: {}", socket_path);
             let socket_path = socket_path.clone();
-            let channel = Endpoint::try_from("http://[::]:50051")?
+            let mut endpoint = Endpoint::try_from("http://[::]:50051")?;
+            if let Some(t) = timeout {
+                endpoint = endpoint.timeout(t);
+            }
+            let channel = endpoint
                 .connect_with_connector(service_fn(move |_: Uri| {
                     let path = socket_path.clone();
                     async move {
@@ -208,12 +277,214 @@ impl RpcResolver {
             }
         }
 
-        let channel = endpoint
-            .timeout(Duration::from_millis(options.deadline_ms as u64))
-            .connect()
-            .await?;
+        if let Some(t) = timeout {
+            endpoint = endpoint.timeout(t);
+        }
+        let channel = endpoint.connect().await?;
 
         Ok(ServiceClient::new(channel))
+    }
+
+    fn spawn_event_stream(
+        options: FlagdOptions,
+        mut client: Option<ClientType>,
+        cache: Arc<CacheService<CachedResolution>>,
+        cache_state: Arc<Mutex<RpcCacheState>>,
+        ready_tx: tokio::sync::oneshot::Sender<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        let stream_deadline_ms = options.stream_deadline_ms;
+        let initial_delay = Duration::from_millis(u64::from(options.retry_backoff_ms.max(1)));
+        let max_delay = Duration::from_millis(u64::from(
+            options
+                .retry_backoff_max_ms
+                .max(options.retry_backoff_ms.max(1)),
+        ));
+
+        tokio::spawn(async move {
+            let mut retry_delay = initial_delay;
+            let mut ready_tx = Some(ready_tx);
+
+            loop {
+                if client.is_none() {
+                    match RpcResolver::establish_connection(&options, None).await {
+                        Ok(c) => client = Some(c),
+                        Err(err) => {
+                            warn!(error = %err, "failed to open RPC event stream channel; purging cache");
+                            {
+                                let mut state = cache_state.lock().await;
+                                state.epoch = state.epoch.wrapping_add(1);
+                                state.active = false;
+                                cache.purge().await;
+                            }
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            sleep(retry_delay).await;
+                            retry_delay = retry_delay.saturating_mul(2).min(max_delay);
+                            continue;
+                        }
+                    }
+                }
+
+                let mut req = tonic::Request::new(EventStreamRequest {});
+                if stream_deadline_ms > 0 {
+                    req.set_timeout(Duration::from_millis(u64::from(stream_deadline_ms)));
+                }
+                let active_client = client.as_mut().expect("event stream client initialized");
+                match active_client.event_stream(req).await {
+                    Ok(response) => {
+                        let mut stream = response.into_inner();
+                        loop {
+                            match stream.message().await {
+                                Ok(Some(event)) => match event.r#type.as_str() {
+                                    "provider_ready" => {
+                                        debug!("RPC event stream ready; enabling static cache");
+                                        {
+                                            let mut state = cache_state.lock().await;
+                                            state.epoch = state.epoch.wrapping_add(1);
+                                            cache.purge().await;
+                                            state.active = true;
+                                        }
+                                        retry_delay = initial_delay;
+                                        if let Some(tx) = ready_tx.take() {
+                                            let _ = tx.send(());
+                                        }
+                                    }
+                                    "configuration_change" => {
+                                        Self::handle_configuration_change(
+                                            &cache,
+                                            &cache_state,
+                                            event.data,
+                                        )
+                                        .await;
+                                    }
+                                    other => {
+                                        debug!(event_type = other, "ignoring RPC stream event");
+                                    }
+                                },
+                                Ok(None) => {
+                                    debug!("RPC event stream closed; purging cache");
+                                    {
+                                        let mut state = cache_state.lock().await;
+                                        state.epoch = state.epoch.wrapping_add(1);
+                                        state.active = false;
+                                        cache.purge().await;
+                                    }
+                                    if let Some(tx) = ready_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    break;
+                                }
+                                Err(status) => {
+                                    warn!(error = %status, "RPC event stream error; purging cache");
+                                    {
+                                        let mut state = cache_state.lock().await;
+                                        state.epoch = state.epoch.wrapping_add(1);
+                                        state.active = false;
+                                        cache.purge().await;
+                                    }
+                                    if let Some(tx) = ready_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(status) => {
+                        warn!(error = %status, "failed to connect RPC event stream; purging cache");
+                        {
+                            let mut state = cache_state.lock().await;
+                            state.epoch = state.epoch.wrapping_add(1);
+                            state.active = false;
+                            cache.purge().await;
+                        }
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+
+                sleep(retry_delay).await;
+                retry_delay = retry_delay.saturating_mul(2).min(max_delay);
+            }
+        })
+    }
+
+    async fn handle_configuration_change(
+        cache: &CacheService<CachedResolution>,
+        cache_state: &Mutex<RpcCacheState>,
+        data: Option<prost_types::Struct>,
+    ) {
+        let mut state = cache_state.lock().await;
+        state.epoch = state.epoch.wrapping_add(1);
+
+        if let Some(ref s) = data {
+            if let Some(prost_types::value::Kind::StructValue(flags)) =
+                s.fields.get("flags").and_then(|v| v.kind.as_ref())
+                && !flags.fields.is_empty()
+            {
+                for flag_key in flags.fields.keys() {
+                    debug!(flag_key, "invalidating cached flag on configuration_change");
+                    cache.remove(flag_key).await;
+                }
+                return;
+            }
+            if let Some(prost_types::value::Kind::StringValue(flag_key)) =
+                s.fields.get("flagKey").and_then(|v| v.kind.as_ref())
+                && !flag_key.is_empty()
+            {
+                debug!(flag_key, "invalidating cached flag on configuration_change");
+                cache.remove(flag_key).await;
+                return;
+            }
+        }
+
+        debug!("configuration_change missing flags map; purging entire cache");
+        cache.purge().await;
+    }
+
+    /// Look up a cached resolution if caching is active, or return the current cache epoch
+    /// to validate against concurrent invalidations when caching the RPC result.
+    async fn lookup_cache_or_epoch<T>(
+        &self,
+        flag_key: &str,
+        value_converter: impl Fn(Value) -> Option<T>,
+    ) -> Result<ResolutionDetails<T>, Option<u64>> {
+        let Some(cache) = &self.cache else {
+            return Err(None);
+        };
+        let state = self.cache_state.lock().await;
+        if !state.active {
+            return Err(None);
+        }
+        if let Some(cached) = cache.get_by_key(flag_key).await
+            && let Some(result) = cached.into_resolution(value_converter)
+        {
+            return Ok(result);
+        }
+        Err(Some(state.epoch))
+    }
+
+    async fn cache_value<T>(
+        &self,
+        flag_key: &str,
+        start_epoch: Option<u64>,
+        value: Value,
+        result: &ResolutionDetails<T>,
+    ) {
+        let (Some(cache), Some(expected_epoch)) = (&self.cache, start_epoch) else {
+            return;
+        };
+        if !should_cache(result) {
+            return;
+        }
+        let state = self.cache_state.lock().await;
+        if state.active && state.epoch == expected_epoch {
+            cache
+                .add_by_key(flag_key, CachedResolution::from_resolution(value, result))
+                .await;
+        }
     }
 }
 
@@ -230,6 +501,16 @@ impl FeatureProvider for RpcResolver {
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<bool>, EvaluationError> {
         debug!(flag_key, "resolving boolean flag");
+        let start_epoch = match self
+            .lookup_cache_or_epoch(flag_key, |v| match v {
+                Value::Bool(b) => Some(b),
+                _ => None,
+            })
+            .await
+        {
+            Ok(cached) => return Ok(cached),
+            Err(epoch) => epoch,
+        };
         let request = ResolveBooleanRequest {
             flag_key: flag_key.to_string(),
             context: convert_context(context),
@@ -239,14 +520,17 @@ impl FeatureProvider for RpcResolver {
             Ok(response) => {
                 let inner: ResolveBooleanResponse = response.into_inner();
                 debug!(flag_key, value = ?inner.value, reason = %inner.reason, "boolean flag resolved");
-                Ok(ResolutionDetails {
+                let result = ResolutionDetails {
                     value: inner
                         .value
                         .ok_or_else(|| code_default_error(flag_key, &inner.reason))?,
                     variant: inner.variant,
                     reason: Some(EvaluationReason::Other(inner.reason)),
                     flag_metadata: inner.metadata.map(convert_proto_metadata),
-                })
+                };
+                self.cache_value(flag_key, start_epoch, Value::Bool(result.value), &result)
+                    .await;
+                Ok(result)
             }
             Err(status) => {
                 error!(flag_key, error = %status, "failed to resolve boolean flag");
@@ -265,6 +549,16 @@ impl FeatureProvider for RpcResolver {
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<String>, EvaluationError> {
         debug!(flag_key, "resolving string flag");
+        let start_epoch = match self
+            .lookup_cache_or_epoch(flag_key, |v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .await
+        {
+            Ok(cached) => return Ok(cached),
+            Err(epoch) => epoch,
+        };
         let request = ResolveStringRequest {
             flag_key: flag_key.to_string(),
             context: convert_context(context),
@@ -274,14 +568,22 @@ impl FeatureProvider for RpcResolver {
             Ok(response) => {
                 let inner: ResolveStringResponse = response.into_inner();
                 debug!(flag_key, value = ?inner.value, reason = %inner.reason, "string flag resolved");
-                Ok(ResolutionDetails {
+                let result = ResolutionDetails {
                     value: inner
                         .value
                         .ok_or_else(|| code_default_error(flag_key, &inner.reason))?,
                     variant: inner.variant,
                     reason: Some(EvaluationReason::Other(inner.reason)),
                     flag_metadata: inner.metadata.map(convert_proto_metadata),
-                })
+                };
+                self.cache_value(
+                    flag_key,
+                    start_epoch,
+                    Value::String(result.value.clone()),
+                    &result,
+                )
+                .await;
+                Ok(result)
             }
             Err(status) => {
                 error!(flag_key, error = %status, "failed to resolve string flag");
@@ -300,6 +602,16 @@ impl FeatureProvider for RpcResolver {
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<f64>, EvaluationError> {
         debug!(flag_key, "resolving float flag");
+        let start_epoch = match self
+            .lookup_cache_or_epoch(flag_key, |v| match v {
+                Value::Float(f) => Some(f),
+                _ => None,
+            })
+            .await
+        {
+            Ok(cached) => return Ok(cached),
+            Err(epoch) => epoch,
+        };
         let request = ResolveFloatRequest {
             flag_key: flag_key.to_string(),
             context: convert_context(context),
@@ -309,14 +621,17 @@ impl FeatureProvider for RpcResolver {
             Ok(response) => {
                 let inner: ResolveFloatResponse = response.into_inner();
                 debug!(flag_key, value = ?inner.value, reason = %inner.reason, "float flag resolved");
-                Ok(ResolutionDetails {
+                let result = ResolutionDetails {
                     value: inner
                         .value
                         .ok_or_else(|| code_default_error(flag_key, &inner.reason))?,
                     variant: inner.variant,
                     reason: Some(EvaluationReason::Other(inner.reason)),
                     flag_metadata: inner.metadata.map(convert_proto_metadata),
-                })
+                };
+                self.cache_value(flag_key, start_epoch, Value::Float(result.value), &result)
+                    .await;
+                Ok(result)
             }
             Err(status) => {
                 error!(flag_key, error = %status, "failed to resolve float flag");
@@ -335,6 +650,16 @@ impl FeatureProvider for RpcResolver {
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<i64>, EvaluationError> {
         debug!(flag_key, "resolving integer flag");
+        let start_epoch = match self
+            .lookup_cache_or_epoch(flag_key, |v| match v {
+                Value::Int(i) => Some(i),
+                _ => None,
+            })
+            .await
+        {
+            Ok(cached) => return Ok(cached),
+            Err(epoch) => epoch,
+        };
         let request = ResolveIntRequest {
             flag_key: flag_key.to_string(),
             context: convert_context(context),
@@ -344,14 +669,17 @@ impl FeatureProvider for RpcResolver {
             Ok(response) => {
                 let inner: ResolveIntResponse = response.into_inner();
                 debug!(flag_key, value = ?inner.value, reason = %inner.reason, "integer flag resolved");
-                Ok(ResolutionDetails {
+                let result = ResolutionDetails {
                     value: inner
                         .value
                         .ok_or_else(|| code_default_error(flag_key, &inner.reason))?,
                     variant: inner.variant,
                     reason: Some(EvaluationReason::Other(inner.reason)),
                     flag_metadata: inner.metadata.map(convert_proto_metadata),
-                })
+                };
+                self.cache_value(flag_key, start_epoch, Value::Int(result.value), &result)
+                    .await;
+                Ok(result)
             }
             Err(status) => {
                 error!(flag_key, error = %status, "failed to resolve integer flag");
@@ -370,6 +698,16 @@ impl FeatureProvider for RpcResolver {
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<StructValue>, EvaluationError> {
         debug!(flag_key, "resolving struct flag");
+        let start_epoch = match self
+            .lookup_cache_or_epoch(flag_key, |v| match v {
+                Value::Struct(s) => Some(s),
+                _ => None,
+            })
+            .await
+        {
+            Ok(cached) => return Ok(cached),
+            Err(epoch) => epoch,
+        };
         let request = ResolveObjectRequest {
             flag_key: flag_key.to_string(),
             context: convert_context(context),
@@ -379,7 +717,7 @@ impl FeatureProvider for RpcResolver {
             Ok(response) => {
                 let inner: ResolveObjectResponse = response.into_inner();
                 debug!(flag_key, reason = %inner.reason, "struct flag resolved");
-                Ok(ResolutionDetails {
+                let result = ResolutionDetails {
                     value: inner
                         .value
                         .map(convert_proto_struct_to_struct_value)
@@ -387,7 +725,15 @@ impl FeatureProvider for RpcResolver {
                     variant: inner.variant,
                     reason: Some(EvaluationReason::Other(inner.reason)),
                     flag_metadata: inner.metadata.map(convert_proto_metadata),
-                })
+                };
+                self.cache_value(
+                    flag_key,
+                    start_epoch,
+                    Value::Struct(result.value.clone()),
+                    &result,
+                )
+                .await;
+                Ok(result)
             }
             Err(status) => {
                 error!(flag_key, error = %status, "failed to resolve struct flag");
