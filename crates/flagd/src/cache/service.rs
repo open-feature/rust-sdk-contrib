@@ -28,8 +28,8 @@
 //! };
 //! ```
 
-use open_feature::{EvaluationContext, EvaluationContextFieldValue};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use open_feature::provider::ResolutionDetails;
+use open_feature::{EvaluationContext, EvaluationReason, FlagMetadata, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -104,6 +104,45 @@ impl Default for CacheSettings {
     }
 }
 
+/// Cached evaluation result preserving typed value, variant, and flag metadata.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedResolution {
+    value: Value,
+    variant: Option<String>,
+    flag_metadata: Option<FlagMetadata>,
+}
+
+impl CachedResolution {
+    pub(crate) fn from_resolution<T>(value: Value, result: &ResolutionDetails<T>) -> Self {
+        Self {
+            value,
+            variant: result.variant.clone(),
+            flag_metadata: result.flag_metadata.clone(),
+        }
+    }
+
+    pub(crate) fn into_resolution<T>(
+        self,
+        value_converter: impl Fn(Value) -> Option<T>,
+    ) -> Option<ResolutionDetails<T>> {
+        value_converter(self.value).map(|value| ResolutionDetails {
+            value,
+            variant: self.variant,
+            reason: Some(EvaluationReason::Cached),
+            flag_metadata: self.flag_metadata,
+        })
+    }
+}
+
+/// Returns true only for STATIC evaluations per the flagd provider specification.
+pub(crate) fn should_cache<T>(result: &ResolutionDetails<T>) -> bool {
+    match result.reason.as_ref() {
+        Some(EvaluationReason::Static) => true,
+        Some(EvaluationReason::Other(reason)) => reason.eq_ignore_ascii_case("STATIC"),
+        _ => false,
+    }
+}
+
 /// Entry in the cache with timestamp for TTL tracking
 #[derive(Debug)]
 struct CacheEntry<V>
@@ -127,40 +166,8 @@ pub trait Cache<K, V>: Send + Sync + std::fmt::Debug {
     fn remove(&mut self, key: &K) -> bool;
 }
 
-#[derive(Hash, Eq, PartialEq, Clone, Debug)]
-struct CacheKey {
-    flag_key: String,
-    context_hash: String,
-}
-
-impl CacheKey {
-    pub fn new(flag_key: &str, context: &EvaluationContext) -> Self {
-        let mut hasher = DefaultHasher::new();
-        // Hash targeting key if present
-        if let Some(key) = &context.targeting_key {
-            key.hash(&mut hasher);
-        }
-        // Hash custom fields
-        for (key, value) in &context.custom_fields {
-            key.hash(&mut hasher);
-            match value {
-                EvaluationContextFieldValue::String(s) => s.hash(&mut hasher),
-                EvaluationContextFieldValue::Bool(b) => b.hash(&mut hasher),
-                EvaluationContextFieldValue::Int(i) => i.hash(&mut hasher),
-                EvaluationContextFieldValue::Float(f) => f.to_bits().hash(&mut hasher),
-                EvaluationContextFieldValue::DateTime(dt) => dt.to_string().hash(&mut hasher),
-                EvaluationContextFieldValue::Struct(s) => format!("{:?}", s).hash(&mut hasher),
-            }
-        }
-        Self {
-            flag_key: flag_key.to_string(),
-            context_hash: hasher.finish().to_string(),
-        }
-    }
-}
-
-/// Type alias for the thread-safe cache implementation
-type SharedCache<V> = Arc<RwLock<Box<dyn Cache<CacheKey, CacheEntry<V>>>>>;
+/// Type alias for the thread-safe cache implementation keyed by flag key
+type SharedCache<V> = Arc<RwLock<Box<dyn Cache<String, CacheEntry<V>>>>>;
 
 /// Service managing cache operations and lifecycle
 #[derive(Debug)]
@@ -184,23 +191,17 @@ where
         let (enabled, cache) = match settings.cache_type {
             CacheType::Lru => {
                 let lru = crate::cache::lru::LruCacheImpl::new(settings.max_size);
-                (
-                    true,
-                    Box::new(lru) as Box<dyn Cache<CacheKey, CacheEntry<V>>>,
-                )
+                (true, Box::new(lru) as Box<dyn Cache<String, CacheEntry<V>>>)
             }
             CacheType::InMemory => {
                 let mem = crate::cache::in_memory::InMemoryCache::new();
-                (
-                    true,
-                    Box::new(mem) as Box<dyn Cache<CacheKey, CacheEntry<V>>>,
-                )
+                (true, Box::new(mem) as Box<dyn Cache<String, CacheEntry<V>>>)
             }
             CacheType::Disabled => {
                 let mem = crate::cache::in_memory::InMemoryCache::new();
                 (
                     false,
-                    Box::new(mem) as Box<dyn Cache<CacheKey, CacheEntry<V>>>,
+                    Box::new(mem) as Box<dyn Cache<String, CacheEntry<V>>>,
                 )
             }
         };
@@ -212,12 +213,32 @@ where
         }
     }
 
-    pub async fn get(&self, flag_key: &str, context: &EvaluationContext) -> Option<V> {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Retrieve a cached value by `flag_key`.
+    ///
+    /// `_context` is accepted for backwards compatibility and ignored because only
+    /// context-independent `STATIC` flag evaluations are cached.
+    pub async fn get(&self, flag_key: &str, _context: &EvaluationContext) -> Option<V> {
+        self.get_by_key(flag_key).await
+    }
+
+    /// Store a cached value by `flag_key`.
+    ///
+    /// `_context` is accepted for backwards compatibility and ignored because only
+    /// context-independent `STATIC` flag evaluations are cached.
+    pub async fn add(&self, flag_key: &str, _context: &EvaluationContext, value: V) -> bool {
+        self.add_by_key(flag_key, value).await
+    }
+
+    pub(crate) async fn get_by_key(&self, flag_key: &str) -> Option<V> {
         if !self.enabled {
             return None;
         }
 
-        let cache_key = CacheKey::new(flag_key, context);
+        let cache_key = flag_key.to_string();
         let mut cache = self.cache.write().await;
 
         if let Some(entry) = cache.get(&cache_key) {
@@ -232,17 +253,24 @@ where
         None
     }
 
-    pub async fn add(&self, flag_key: &str, context: &EvaluationContext, value: V) -> bool {
+    pub(crate) async fn add_by_key(&self, flag_key: &str, value: V) -> bool {
         if !self.enabled {
             return false;
         }
-        let cache_key = CacheKey::new(flag_key, context);
         let mut cache = self.cache.write().await;
         let entry = CacheEntry {
             value,
             created_at: Instant::now(),
         };
-        cache.add(cache_key, entry)
+        cache.add(flag_key.to_string(), entry)
+    }
+
+    pub async fn remove(&self, flag_key: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let mut cache = self.cache.write().await;
+        cache.remove(&flag_key.to_string())
     }
 
     pub async fn purge(&self) {
@@ -272,26 +300,21 @@ mod tests {
             ttl: None,
         };
         let service = CacheService::<String>::new(settings);
+        let ctx1 = EvaluationContext::default().with_targeting_key("user-1");
+        let ctx2 = EvaluationContext::default().with_targeting_key("user-2");
 
-        let context1 = EvaluationContext::default()
-            .with_targeting_key("user1")
-            .with_custom_field("email", "test1@example.com");
+        service.add("key1", &ctx1, "value1".to_string()).await;
+        service.add("key2", &ctx1, "value2".to_string()).await;
 
-        let context2 = EvaluationContext::default()
-            .with_targeting_key("user2")
-            .with_custom_field("email", "test2@example.com");
+        // Context is ignored because only STATIC flags are cached
+        assert_eq!(service.get("key1", &ctx2).await, Some("value1".to_string()));
+        assert_eq!(service.get("key2", &ctx2).await, Some("value2".to_string()));
 
-        service.add("key1", &context1, "value1".to_string()).await;
-        service.add("key1", &context2, "value2".to_string()).await;
-
-        assert_eq!(
-            service.get("key1", &context1).await,
-            Some("value1".to_string())
-        );
-        assert_eq!(
-            service.get("key1", &context2).await,
-            Some("value2".to_string())
-        );
+        // Adding a 3rd entry evicts least recently used ("key1")
+        service.add("key3", &ctx1, "value3".to_string()).await;
+        assert_eq!(service.get("key1", &ctx1).await, None);
+        assert_eq!(service.get("key2", &ctx1).await, Some("value2".to_string()));
+        assert_eq!(service.get("key3", &ctx1).await, Some("value3".to_string()));
     }
 
     #[test(tokio::test)]
@@ -299,22 +322,15 @@ mod tests {
         let settings = CacheSettings {
             cache_type: CacheType::InMemory,
             max_size: 10,
-            ttl: Some(Duration::from_secs(1)),
+            ttl: Some(Duration::from_millis(150)),
         };
         let service = CacheService::<String>::new(settings);
 
-        let context = EvaluationContext::default()
-            .with_targeting_key("user1")
-            .with_custom_field("version", "1.0.0");
+        service.add_by_key("key1", "value1".to_string()).await;
+        assert_eq!(service.get_by_key("key1").await, Some("value1".to_string()));
 
-        service.add("key1", &context, "value1".to_string()).await;
-        assert_eq!(
-            service.get("key1", &context).await,
-            Some("value1".to_string())
-        );
-
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(service.get("key1", &context).await, None);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(service.get_by_key("key1").await, None);
     }
 
     #[test(tokio::test)]
@@ -325,15 +341,15 @@ mod tests {
             ttl: None,
         };
         let service = CacheService::<String>::new(settings);
+        assert!(!service.is_enabled());
 
-        let context = EvaluationContext::default().with_targeting_key("user1");
-
-        service.add("key1", &context, "value1".to_string()).await;
-        assert_eq!(service.get("key1", &context).await, None);
+        service.add_by_key("key1", "value1".to_string()).await;
+        assert_eq!(service.get_by_key("key1").await, None);
+        assert!(!service.remove("key1").await);
     }
 
     #[test(tokio::test)]
-    async fn test_different_contexts_same_flag() {
+    async fn test_cache_service_remove_and_purge() {
         let settings = CacheSettings {
             cache_type: CacheType::InMemory,
             max_size: 10,
@@ -341,28 +357,45 @@ mod tests {
         };
         let service = CacheService::<String>::new(settings);
 
-        let context1 = EvaluationContext::default()
-            .with_targeting_key("user1")
-            .with_custom_field("email", "test1@example.com");
+        service.add_by_key("flag-a", "v1".to_string()).await;
+        service.add_by_key("flag-b", "v2".to_string()).await;
 
-        let context2 = EvaluationContext::default()
-            .with_targeting_key("user1")
-            .with_custom_field("email", "test2@example.com");
+        assert!(service.remove("flag-a").await);
+        assert_eq!(service.get_by_key("flag-a").await, None);
+        assert_eq!(service.get_by_key("flag-b").await, Some("v2".to_string()));
 
-        service
-            .add("feature-flag", &context1, "variant1".to_string())
-            .await;
-        service
-            .add("feature-flag", &context2, "variant2".to_string())
-            .await;
+        service.purge().await;
+        assert_eq!(service.get_by_key("flag-b").await, None);
+    }
 
-        assert_eq!(
-            service.get("feature-flag", &context1).await,
-            Some("variant1".to_string())
-        );
-        assert_eq!(
-            service.get("feature-flag", &context2).await,
-            Some("variant2".to_string())
-        );
+    #[test]
+    fn test_cached_resolution_preserves_details_and_handles_type_mismatch() {
+        let metadata = FlagMetadata::default().with_value("scope", "app");
+        let original = ResolutionDetails {
+            value: true,
+            variant: Some("on".to_string()),
+            reason: Some(EvaluationReason::Static),
+            flag_metadata: Some(metadata.clone()),
+        };
+
+        let cached = CachedResolution::from_resolution(Value::Bool(original.value), &original);
+
+        let hit = cached
+            .clone()
+            .into_resolution(|v| match v {
+                Value::Bool(b) => Some(b),
+                _ => None,
+            })
+            .expect("matching type should succeed");
+        assert!(hit.value);
+        assert_eq!(hit.variant.as_deref(), Some("on"));
+        assert_eq!(hit.reason, Some(EvaluationReason::Cached));
+        assert_eq!(hit.flag_metadata, Some(metadata));
+
+        let mismatch = cached.into_resolution(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        });
+        assert!(mismatch.is_none());
     }
 }
