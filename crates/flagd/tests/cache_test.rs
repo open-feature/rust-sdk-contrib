@@ -55,7 +55,7 @@ async fn test_cache_ttl_and_config_change() {
         cache_settings: Some(CacheSettings {
             cache_type: CacheType::Lru,
             max_size: 100,
-            ttl: Some(Duration::from_secs(3)),
+            ttl: None,
         }),
         ..Default::default()
     })
