@@ -166,19 +166,33 @@ impl RpcResolver {
                         active: false,
                         epoch: 0,
                     }));
-                    let event_stream_task = if let Some(cache_ref) = &cache {
-                        // Event stream uses its own channel without the unary deadline_ms timeout
-                        // so long-lived streaming connections are not aborted every deadline_ms.
-                        let stream_client =
-                            RpcResolver::establish_connection(options, None).await.ok();
+                    let (event_stream_task, ready_rx) = if let Some(cache_ref) = &cache {
+                        // Event stream opens its own channel inside the background task without
+                        // the unary deadline_ms timeout so long-lived streams are not aborted
+                        // every deadline_ms and construction stays bounded by wait_ms.
                         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
                         let handle = Self::spawn_event_stream(
                             options.clone(),
-                            stream_client,
                             Arc::clone(cache_ref),
                             Arc::clone(&cache_state),
                             ready_tx,
                         );
+                        (Some(handle), Some(ready_rx))
+                    } else {
+                        (None, None)
+                    };
+
+                    // Construct the resolver before awaiting readiness so dropping this future
+                    // during the wait aborts the background event stream task via Drop.
+                    let resolver = Self {
+                        client,
+                        metadata: OnceLock::new(),
+                        cache,
+                        cache_state,
+                        event_stream_task,
+                    };
+
+                    if let Some(ready_rx) = ready_rx {
                         let wait_ms = u64::from(options.deadline_ms.max(100));
                         match tokio::time::timeout(Duration::from_millis(wait_ms), ready_rx).await {
                             Ok(Ok(())) => {}
@@ -194,18 +208,9 @@ impl RpcResolver {
                                 );
                             }
                         }
-                        Some(handle)
-                    } else {
-                        None
-                    };
+                    }
 
-                    return Ok(Self {
-                        client,
-                        metadata: OnceLock::new(),
-                        cache,
-                        cache_state,
-                        event_stream_task,
-                    });
+                    return Ok(resolver);
                 }
                 Err(e) => {
                     attempts += 1;
@@ -287,7 +292,6 @@ impl RpcResolver {
 
     fn spawn_event_stream(
         options: FlagdOptions,
-        mut client: Option<ClientType>,
         cache: Arc<CacheService<CachedResolution>>,
         cache_state: Arc<Mutex<RpcCacheState>>,
         ready_tx: tokio::sync::oneshot::Sender<()>,
@@ -301,6 +305,7 @@ impl RpcResolver {
         ));
 
         tokio::spawn(async move {
+            let mut client: Option<ClientType> = None;
             let mut retry_delay = initial_delay;
             let mut ready_tx = Some(ready_tx);
 
