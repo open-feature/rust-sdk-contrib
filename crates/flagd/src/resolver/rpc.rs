@@ -1217,4 +1217,563 @@ mod tests {
         let error_code = map_grpc_status_to_error_code(&status);
         assert!(matches!(error_code, EvaluationErrorCode::General(_)));
     }
+
+    type EventStreamSender = Arc<
+        tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<Result<EventStreamResponse, Status>>>>,
+    >;
+
+    struct StreamingMockFlagService {
+        bool_calls: Arc<std::sync::atomic::AtomicUsize>,
+        string_calls: Arc<std::sync::atomic::AtomicUsize>,
+        float_calls: Arc<std::sync::atomic::AtomicUsize>,
+        int_calls: Arc<std::sync::atomic::AtomicUsize>,
+        object_calls: Arc<std::sync::atomic::AtomicUsize>,
+        event_tx: EventStreamSender,
+        bool_value: Arc<std::sync::atomic::AtomicBool>,
+        reason: Arc<tokio::sync::RwLock<String>>,
+        send_ready: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[tonic::async_trait]
+    impl Service for StreamingMockFlagService {
+        async fn resolve_boolean(
+            &self,
+            _request: Request<ResolveBooleanRequest>,
+        ) -> Result<Response<ResolveBooleanResponse>, Status> {
+            self.bool_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let val = self.bool_value.load(std::sync::atomic::Ordering::SeqCst);
+            let reason = self.reason.read().await.clone();
+            Ok(Response::new(ResolveBooleanResponse {
+                value: Some(val),
+                reason,
+                variant: Some(if val { "on" } else { "off" }.to_string()),
+                metadata: Some(create_test_metadata()),
+            }))
+        }
+
+        async fn resolve_string(
+            &self,
+            request: Request<ResolveStringRequest>,
+        ) -> Result<Response<ResolveStringResponse>, Status> {
+            self.string_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reason = self.reason.read().await.clone();
+            Ok(Response::new(ResolveStringResponse {
+                value: Some(format!("val-{}", request.get_ref().flag_key)),
+                reason,
+                variant: Some("v1".to_string()),
+                metadata: Some(create_test_metadata()),
+            }))
+        }
+
+        async fn resolve_float(
+            &self,
+            _request: Request<ResolveFloatRequest>,
+        ) -> Result<Response<ResolveFloatResponse>, Status> {
+            self.float_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reason = self.reason.read().await.clone();
+            Ok(Response::new(ResolveFloatResponse {
+                value: Some(2.5),
+                reason,
+                variant: Some("half".to_string()),
+                metadata: Some(create_test_metadata()),
+            }))
+        }
+
+        async fn resolve_int(
+            &self,
+            _request: Request<ResolveIntRequest>,
+        ) -> Result<Response<ResolveIntResponse>, Status> {
+            self.int_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reason = self.reason.read().await.clone();
+            Ok(Response::new(ResolveIntResponse {
+                value: Some(42),
+                reason,
+                variant: Some("answer".to_string()),
+                metadata: Some(create_test_metadata()),
+            }))
+        }
+
+        async fn resolve_object(
+            &self,
+            _request: Request<ResolveObjectRequest>,
+        ) -> Result<Response<ResolveObjectResponse>, Status> {
+            self.object_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reason = self.reason.read().await.clone();
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "key".to_string(),
+                prost_types::Value {
+                    kind: Some(prost_types::value::Kind::StringValue("value".to_string())),
+                },
+            );
+            Ok(Response::new(ResolveObjectResponse {
+                value: Some(prost_types::Struct { fields }),
+                reason,
+                variant: Some("obj".to_string()),
+                metadata: Some(create_test_metadata()),
+            }))
+        }
+
+        type EventStreamStream =
+            Pin<Box<dyn Stream<Item = Result<EventStreamResponse, Status>> + Send + 'static>>;
+
+        async fn event_stream(
+            &self,
+            _request: Request<EventStreamRequest>,
+        ) -> Result<Response<Self::EventStreamStream>, Status> {
+            if !self.send_ready.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Status::unavailable("event stream unavailable"));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let _ = tx
+                .send(Ok(EventStreamResponse {
+                    r#type: "provider_ready".to_string(),
+                    data: None,
+                }))
+                .await;
+            *self.event_tx.lock().await = Some(tx);
+            let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+            Ok(Response::new(Box::pin(stream)))
+        }
+    }
+
+    struct StreamingTestHarness {
+        target: String,
+        bool_calls: Arc<std::sync::atomic::AtomicUsize>,
+        string_calls: Arc<std::sync::atomic::AtomicUsize>,
+        float_calls: Arc<std::sync::atomic::AtomicUsize>,
+        int_calls: Arc<std::sync::atomic::AtomicUsize>,
+        object_calls: Arc<std::sync::atomic::AtomicUsize>,
+        reason: Arc<tokio::sync::RwLock<String>>,
+        send_ready: Arc<std::sync::atomic::AtomicBool>,
+        event_tx: EventStreamSender,
+        _shutdown: oneshot::Sender<()>,
+    }
+
+    async fn start_streaming_server(
+        initial_reason: &str,
+        send_ready: bool,
+    ) -> StreamingTestHarness {
+        let bool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let string_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let float_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let int_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let object_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bool_value = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reason = Arc::new(tokio::sync::RwLock::new(initial_reason.to_string()));
+        let send_ready_flag = Arc::new(std::sync::atomic::AtomicBool::new(send_ready));
+        let event_tx = Arc::new(tokio::sync::Mutex::new(None));
+
+        let svc = StreamingMockFlagService {
+            bool_calls: Arc::clone(&bool_calls),
+            string_calls: Arc::clone(&string_calls),
+            float_calls: Arc::clone(&float_calls),
+            int_calls: Arc::clone(&int_calls),
+            object_calls: Arc::clone(&object_calls),
+            event_tx: Arc::clone(&event_tx),
+            bool_value,
+            reason: Arc::clone(&reason),
+            send_ready: Arc::clone(&send_ready_flag),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        let server = Server::builder()
+            .add_service(ServiceServer::new(svc))
+            .serve_with_incoming(TcpListenerStream::new(listener));
+
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = server => {},
+                _ = shutdown_rx => {},
+            }
+        });
+
+        StreamingTestHarness {
+            target: format!("{}:{}", addr.ip(), addr.port()),
+            bool_calls,
+            string_calls,
+            float_calls,
+            int_calls,
+            object_calls,
+            reason,
+            send_ready: send_ready_flag,
+            event_tx,
+            _shutdown: shutdown_tx,
+        }
+    }
+
+    async fn wait_for_epoch_change(resolver: &RpcResolver, previous_epoch: u64) -> u64 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let epoch = resolver.cache_state.lock().await.epoch;
+                if epoch != previous_epoch {
+                    return epoch;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for RPC cache epoch change")
+    }
+
+    #[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn test_rpc_caches_static_flags_and_preserves_details() {
+        let h = start_streaming_server("STATIC", true).await;
+
+        let options = FlagdOptions {
+            host: h.target,
+            port: 8013,
+            deadline_ms: 500,
+            cache_settings: Some(crate::CacheSettings {
+                cache_type: crate::CacheType::Lru,
+                max_size: 100,
+                ttl: Some(Duration::from_secs(60)),
+            }),
+            ..Default::default()
+        };
+        let resolver = RpcResolver::new(&options).await.unwrap();
+
+        let ctx1 = EvaluationContext::default().with_targeting_key("user-1");
+        let ctx2 = EvaluationContext::default().with_targeting_key("user-2");
+
+        // Bool
+        let b1 = resolver
+            .resolve_bool_value("bool-flag", &ctx1)
+            .await
+            .unwrap();
+        assert!(b1.value);
+        assert_eq!(b1.variant.as_deref(), Some("on"));
+        assert_eq!(
+            b1.flag_metadata
+                .as_ref()
+                .and_then(|m| m.values.get("string_key")),
+            Some(&open_feature::FlagMetadataValue::String("test".to_string()))
+        );
+
+        let b2 = resolver
+            .resolve_bool_value("bool-flag", &ctx2)
+            .await
+            .unwrap();
+        assert!(b2.value);
+        assert_eq!(b2.reason, Some(EvaluationReason::Cached));
+        assert_eq!(b2.variant, b1.variant);
+        assert_eq!(b2.flag_metadata, b1.flag_metadata);
+        assert_eq!(h.bool_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // String
+        let s1 = resolver
+            .resolve_string_value("str-flag", &ctx1)
+            .await
+            .unwrap();
+        assert_eq!(s1.variant.as_deref(), Some("v1"));
+        assert!(s1.flag_metadata.is_some());
+        let s2 = resolver
+            .resolve_string_value("str-flag", &ctx2)
+            .await
+            .unwrap();
+        assert_eq!(s2.value, "val-str-flag");
+        assert_eq!(s2.reason, Some(EvaluationReason::Cached));
+        assert_eq!(s2.variant, s1.variant);
+        assert_eq!(s2.flag_metadata, s1.flag_metadata);
+        assert_eq!(h.string_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Int
+        let i1 = resolver.resolve_int_value("int-flag", &ctx1).await.unwrap();
+        assert_eq!(i1.variant.as_deref(), Some("answer"));
+        assert!(i1.flag_metadata.is_some());
+        let i2 = resolver.resolve_int_value("int-flag", &ctx2).await.unwrap();
+        assert_eq!(i2.value, 42);
+        assert_eq!(i2.reason, Some(EvaluationReason::Cached));
+        assert_eq!(i2.variant, i1.variant);
+        assert_eq!(i2.flag_metadata, i1.flag_metadata);
+        assert_eq!(h.int_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Float
+        let f1 = resolver
+            .resolve_float_value("float-flag", &ctx1)
+            .await
+            .unwrap();
+        assert_eq!(f1.variant.as_deref(), Some("half"));
+        assert!(f1.flag_metadata.is_some());
+        let f2 = resolver
+            .resolve_float_value("float-flag", &ctx2)
+            .await
+            .unwrap();
+        assert_eq!(f2.value, 2.5);
+        assert_eq!(f2.reason, Some(EvaluationReason::Cached));
+        assert_eq!(f2.variant, f1.variant);
+        assert_eq!(f2.flag_metadata, f1.flag_metadata);
+        assert_eq!(h.float_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Struct
+        let obj1 = resolver
+            .resolve_struct_value("obj-flag", &ctx1)
+            .await
+            .unwrap();
+        assert_eq!(obj1.variant.as_deref(), Some("obj"));
+        assert!(obj1.flag_metadata.is_some());
+        let obj2 = resolver
+            .resolve_struct_value("obj-flag", &ctx2)
+            .await
+            .unwrap();
+        assert_eq!(obj2.value, obj1.value);
+        assert_eq!(obj2.reason, Some(EvaluationReason::Cached));
+        assert_eq!(obj2.variant, obj1.variant);
+        assert_eq!(obj2.flag_metadata, obj1.flag_metadata);
+        assert_eq!(h.object_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn test_rpc_does_not_cache_non_static_flags() {
+        let h = start_streaming_server("TARGETING_MATCH", true).await;
+
+        let options = FlagdOptions {
+            host: h.target,
+            port: 8013,
+            deadline_ms: 500,
+            cache_settings: Some(crate::CacheSettings {
+                cache_type: crate::CacheType::Lru,
+                max_size: 100,
+                ttl: Some(Duration::from_secs(60)),
+            }),
+            ..Default::default()
+        };
+        let resolver = RpcResolver::new(&options).await.unwrap();
+        let ctx = EvaluationContext::default().with_targeting_key("user-1");
+
+        let r1 = resolver
+            .resolve_bool_value("targeted-flag", &ctx)
+            .await
+            .unwrap();
+        let r2 = resolver
+            .resolve_bool_value("targeted-flag", &ctx)
+            .await
+            .unwrap();
+        assert_ne!(r1.reason, Some(EvaluationReason::Cached));
+        assert_ne!(r2.reason, Some(EvaluationReason::Cached));
+        assert_eq!(h.bool_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        *h.reason.write().await = "DEFAULT".to_string();
+        let r3 = resolver
+            .resolve_bool_value("default-flag", &ctx)
+            .await
+            .unwrap();
+        let r4 = resolver
+            .resolve_bool_value("default-flag", &ctx)
+            .await
+            .unwrap();
+        assert_ne!(r3.reason, Some(EvaluationReason::Cached));
+        assert_ne!(r4.reason, Some(EvaluationReason::Cached));
+        assert_eq!(h.bool_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn test_rpc_does_not_cache_when_event_stream_unavailable() {
+        let h = start_streaming_server("STATIC", false).await;
+
+        let options = FlagdOptions {
+            host: h.target,
+            port: 8013,
+            deadline_ms: 200,
+            retry_backoff_ms: 5000,
+            retry_backoff_max_ms: 5000,
+            cache_settings: Some(crate::CacheSettings {
+                cache_type: crate::CacheType::Lru,
+                max_size: 100,
+                ttl: Some(Duration::from_secs(60)),
+            }),
+            ..Default::default()
+        };
+        let resolver = RpcResolver::new(&options).await.unwrap();
+        let ctx = EvaluationContext::default();
+
+        let r1 = resolver
+            .resolve_bool_value("bool-flag", &ctx)
+            .await
+            .unwrap();
+        let r2 = resolver
+            .resolve_bool_value("bool-flag", &ctx)
+            .await
+            .unwrap();
+        assert_ne!(r1.reason, Some(EvaluationReason::Cached));
+        assert_ne!(r2.reason, Some(EvaluationReason::Cached));
+        assert_eq!(h.bool_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn test_rpc_invalidates_cache_on_configuration_change_and_stream_disconnect() {
+        let h = start_streaming_server("STATIC", true).await;
+
+        let options = FlagdOptions {
+            host: h.target,
+            port: 8013,
+            deadline_ms: 500,
+            retry_backoff_ms: 5000,
+            retry_backoff_max_ms: 5000,
+            cache_settings: Some(crate::CacheSettings {
+                cache_type: crate::CacheType::Lru,
+                max_size: 100,
+                ttl: Some(Duration::from_secs(60)),
+            }),
+            ..Default::default()
+        };
+        let resolver = RpcResolver::new(&options).await.unwrap();
+        let ctx = EvaluationContext::default();
+
+        // Populate cache for flag-a and flag-b
+        let _ = resolver.resolve_string_value("flag-a", &ctx).await.unwrap();
+        let _ = resolver.resolve_string_value("flag-b", &ctx).await.unwrap();
+        assert_eq!(h.string_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Both hit cache
+        let a_cached = resolver.resolve_string_value("flag-a", &ctx).await.unwrap();
+        let b_cached = resolver.resolve_string_value("flag-b", &ctx).await.unwrap();
+        assert_eq!(a_cached.reason, Some(EvaluationReason::Cached));
+        assert_eq!(b_cached.reason, Some(EvaluationReason::Cached));
+        assert_eq!(h.string_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Send configuration_change for flag-a only
+        let epoch_before = resolver.cache_state.lock().await.epoch;
+        let mut changed_flags = BTreeMap::new();
+        changed_flags.insert(
+            "flag-a".to_string(),
+            prost_types::Value {
+                kind: Some(prost_types::value::Kind::StructValue(prost_types::Struct {
+                    fields: BTreeMap::new(),
+                })),
+            },
+        );
+        let mut event_fields = BTreeMap::new();
+        event_fields.insert(
+            "flags".to_string(),
+            prost_types::Value {
+                kind: Some(prost_types::value::Kind::StructValue(prost_types::Struct {
+                    fields: changed_flags,
+                })),
+            },
+        );
+        {
+            let guard = h.event_tx.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .send(Ok(EventStreamResponse {
+                    r#type: "configuration_change".to_string(),
+                    data: Some(prost_types::Struct {
+                        fields: event_fields,
+                    }),
+                }))
+                .await
+                .unwrap();
+        }
+        let epoch_after_targeted = wait_for_epoch_change(&resolver, epoch_before).await;
+
+        // flag-a must re-fetch, flag-b stays cached
+        let a_refetched = resolver.resolve_string_value("flag-a", &ctx).await.unwrap();
+        let b_still_cached = resolver.resolve_string_value("flag-b", &ctx).await.unwrap();
+        assert_ne!(a_refetched.reason, Some(EvaluationReason::Cached));
+        assert_eq!(b_still_cached.reason, Some(EvaluationReason::Cached));
+        assert_eq!(h.string_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Send configuration_change with empty/missing flags -> full purge
+        {
+            let guard = h.event_tx.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .send(Ok(EventStreamResponse {
+                    r#type: "configuration_change".to_string(),
+                    data: None,
+                }))
+                .await
+                .unwrap();
+        }
+        let epoch_after_purge = wait_for_epoch_change(&resolver, epoch_after_targeted).await;
+
+        let b_after_purge = resolver.resolve_string_value("flag-b", &ctx).await.unwrap();
+        assert_ne!(b_after_purge.reason, Some(EvaluationReason::Cached));
+        assert_eq!(h.string_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        // Drop event stream sender -> cache is purged and caching stays disabled while disconnected
+        h.send_ready
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        h.event_tx.lock().await.take();
+        let _ = wait_for_epoch_change(&resolver, epoch_after_purge).await;
+
+        let b_after_disconnect_1 = resolver.resolve_string_value("flag-b", &ctx).await.unwrap();
+        let b_after_disconnect_2 = resolver.resolve_string_value("flag-b", &ctx).await.unwrap();
+        assert_ne!(b_after_disconnect_1.reason, Some(EvaluationReason::Cached));
+        assert_ne!(b_after_disconnect_2.reason, Some(EvaluationReason::Cached));
+        assert_eq!(h.string_calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+    }
+
+    #[test(tokio::test)]
+    async fn test_handle_configuration_change_edge_cases() {
+        let cache = CacheService::<CachedResolution>::new(crate::CacheSettings {
+            cache_type: crate::CacheType::InMemory,
+            max_size: 10,
+            ttl: None,
+        });
+        let state = Mutex::new(RpcCacheState {
+            active: true,
+            epoch: 0,
+        });
+        let sample = CachedResolution::from_resolution(
+            Value::Bool(true),
+            &ResolutionDetails {
+                value: true,
+                variant: Some("on".to_string()),
+                reason: Some(EvaluationReason::Static),
+                flag_metadata: None,
+            },
+        );
+
+        // Empty flags map triggers full purge
+        cache.add_by_key("a", sample.clone()).await;
+        cache.add_by_key("b", sample.clone()).await;
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "flags".to_string(),
+            prost_types::Value {
+                kind: Some(prost_types::value::Kind::StructValue(prost_types::Struct {
+                    fields: BTreeMap::new(),
+                })),
+            },
+        );
+        RpcResolver::handle_configuration_change(
+            &cache,
+            &state,
+            Some(prost_types::Struct { fields }),
+        )
+        .await;
+        assert!(cache.get_by_key("a").await.is_none());
+        assert!(cache.get_by_key("b").await.is_none());
+
+        // Flat flagKey removes only that key
+        cache.add_by_key("a", sample.clone()).await;
+        cache.add_by_key("b", sample).await;
+        let mut flat = BTreeMap::new();
+        flat.insert(
+            "flagKey".to_string(),
+            prost_types::Value {
+                kind: Some(prost_types::value::Kind::StringValue("a".to_string())),
+            },
+        );
+        RpcResolver::handle_configuration_change(
+            &cache,
+            &state,
+            Some(prost_types::Struct { fields: flat }),
+        )
+        .await;
+        assert!(cache.get_by_key("a").await.is_none());
+        assert!(cache.get_by_key("b").await.is_some());
+    }
 }
