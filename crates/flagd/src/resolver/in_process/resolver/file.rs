@@ -16,6 +16,7 @@ use super::common::{enrich_context, evaluate_targeting, resolve_metadata};
 struct StateSync {
     receiver: tokio::sync::mpsc::Receiver<StorageStateChange>,
     epoch: u64,
+    pending_purge: bool,
 }
 
 pub struct FileResolver {
@@ -64,6 +65,7 @@ impl FileResolver {
             state_sync: Arc::new(Mutex::new(StateSync {
                 receiver: state_receiver,
                 epoch: 0,
+                pending_purge: false,
             })),
         })
     }
@@ -81,10 +83,17 @@ impl FileResolver {
 
         if changed {
             state.epoch = state.epoch.wrapping_add(1);
+            if self.cache.is_some() {
+                state.pending_purge = true;
+            }
+        }
+
+        if state.pending_purge {
             if let Some(cache) = &self.cache {
                 debug!("Flag store state changed, clearing cache");
                 cache.purge().await;
             }
+            state.pending_purge = false;
         }
 
         state.epoch
@@ -103,8 +112,13 @@ impl FileResolver {
 
         if changed {
             state.epoch = state.epoch.wrapping_add(1);
+            state.pending_purge = true;
+        }
+
+        if state.pending_purge {
             debug!("Flag store state changed during evaluation, clearing cache");
             cache.purge().await;
+            state.pending_purge = false;
             return;
         }
 
