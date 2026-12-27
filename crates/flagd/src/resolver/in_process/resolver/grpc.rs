@@ -520,7 +520,6 @@ mod tests {
                 receiver: state_receiver,
                 epoch: 0,
                 pending_purge: false,
-                pending_purge: false,
             })),
         };
         (resolver, tx)
