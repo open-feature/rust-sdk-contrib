@@ -64,11 +64,22 @@ async fn test_cache_ttl_and_config_change() {
 
     let context = EvaluationContext::default();
 
-    let initial_result = provider
-        .resolve_bool_value("bool-flag", &context)
-        .await
-        .unwrap();
-    assert_eq!(initial_result.value, true);
+    // Wait for a cache hit, so the disconnect below really tests invalidation
+    let cached_result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = provider
+                .resolve_bool_value("bool-flag", &context)
+                .await
+                .unwrap();
+            if result.reason == Some(EvaluationReason::Cached) {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the flag to be cached");
+    assert_eq!(cached_result.value, true);
 
     drop(flagd);
 

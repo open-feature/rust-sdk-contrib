@@ -72,6 +72,23 @@ use super::common::upstream::UpstreamConfig;
 
 type ClientType = ServiceClient<Channel>;
 
+/// How long to wait for an HTTP/2 keepalive ack, matching the in-process sync connector.
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Extra time for flagd to end the stream itself before the client enforces the deadline.
+const STREAM_DEADLINE_GRACE: Duration = Duration::from_secs(1);
+
+/// Applies HTTP/2 keepalive so a silently dropped event stream connection is detected.
+fn with_keep_alive(endpoint: Endpoint, keep_alive_time_ms: u64) -> Endpoint {
+    if keep_alive_time_ms == 0 {
+        return endpoint;
+    }
+    endpoint
+        .http2_keep_alive_interval(Duration::from_millis(keep_alive_time_ms))
+        .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
+}
+
 fn convert_proto_metadata(metadata: prost_types::Struct) -> FlagMetadata {
     let mut values = HashMap::new();
     for (k, v) in metadata.fields {
@@ -241,7 +258,10 @@ impl RpcResolver {
         if let Some(socket_path) = &options.socket_path {
             debug!("Attempting Unix socket connection to: {}", socket_path);
             let socket_path = socket_path.clone();
-            let mut endpoint = Endpoint::try_from("http://[::]:50051")?;
+            let mut endpoint = with_keep_alive(
+                Endpoint::try_from("http://[::]:50051")?,
+                options.keep_alive_time_ms,
+            );
             if let Some(t) = timeout {
                 endpoint = endpoint.timeout(t);
             }
@@ -264,7 +284,10 @@ impl RpcResolver {
             .unwrap_or_else(|| format!("{}:{}", options.host, options.port));
         let upstream_config =
             UpstreamConfig::new(target, false, options.tls, options.cert_path.as_deref())?;
-        let mut endpoint = upstream_config.endpoint().clone();
+        let mut endpoint = with_keep_alive(
+            upstream_config.endpoint().clone(),
+            options.keep_alive_time_ms,
+        );
 
         // Extend support for envoy names resolution
         if let Some(uri) = &options.target_uri
@@ -331,6 +354,13 @@ impl RpcResolver {
                     }
                 }
 
+                // tonic only applies the request timeout until the response headers arrive, so the
+                // deadline of the open stream has to be enforced here.
+                let stream_deadline = (stream_deadline_ms > 0).then(|| {
+                    tokio::time::Instant::now()
+                        + Duration::from_millis(u64::from(stream_deadline_ms))
+                        + STREAM_DEADLINE_GRACE
+                });
                 let mut req = tonic::Request::new(EventStreamRequest {});
                 if stream_deadline_ms > 0 {
                     req.set_timeout(Duration::from_millis(u64::from(stream_deadline_ms)));
@@ -340,7 +370,23 @@ impl RpcResolver {
                     Ok(response) => {
                         let mut stream = response.into_inner();
                         loop {
-                            match stream.message().await {
+                            let message = match stream_deadline {
+                                Some(deadline) => {
+                                    match tokio::time::timeout_at(deadline, stream.message()).await
+                                    {
+                                        Ok(message) => message,
+                                        Err(_) => {
+                                            // The connection may be dead, so open a new one.
+                                            client = None;
+                                            Err(tonic::Status::deadline_exceeded(
+                                                "event stream exceeded stream_deadline_ms",
+                                            ))
+                                        }
+                                    }
+                                }
+                                None => stream.message().await,
+                            };
+                            match message {
                                 Ok(Some(event)) => match event.r#type.as_str() {
                                     "provider_ready" => {
                                         debug!("RPC event stream ready; enabling static cache");
@@ -381,7 +427,11 @@ impl RpcResolver {
                                     break;
                                 }
                                 Err(status) => {
-                                    warn!(error = %status, "RPC event stream error; purging cache");
+                                    if status.code() == tonic::Code::DeadlineExceeded {
+                                        debug!(error = %status, "RPC event stream reached its deadline; purging cache");
+                                    } else {
+                                        warn!(error = %status, "RPC event stream error; purging cache");
+                                    }
                                     {
                                         let mut state = cache_state.lock().await;
                                         state.epoch = state.epoch.wrapping_add(1);
@@ -398,6 +448,8 @@ impl RpcResolver {
                     }
                     Err(status) => {
                         warn!(error = %status, "failed to connect RPC event stream; purging cache");
+                        // The connection may be dead, so open a new one.
+                        client = None;
                         {
                             let mut state = cache_state.lock().await;
                             state.epoch = state.epoch.wrapping_add(1);
@@ -763,6 +815,7 @@ mod tests {
     use std::{collections::BTreeMap, pin::Pin};
     use tempfile::TempDir;
     use test_log::test;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
     use tokio::sync::oneshot;
     use tokio::{net::TcpListener, time::Instant};
@@ -1718,6 +1771,104 @@ mod tests {
         assert_ne!(b_after_disconnect_1.reason, Some(EvaluationReason::Cached));
         assert_ne!(b_after_disconnect_2.reason, Some(EvaluationReason::Cached));
         assert_eq!(h.string_calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+    }
+
+    #[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn test_rpc_enforces_stream_deadline_on_open_stream() {
+        // The mock never ends the stream, like a connection that was dropped silently.
+        let h = start_streaming_server("STATIC", true).await;
+
+        let options = FlagdOptions {
+            host: h.target,
+            port: 8013,
+            deadline_ms: 500,
+            stream_deadline_ms: 200,
+            retry_backoff_ms: 10,
+            cache_settings: Some(crate::CacheSettings {
+                cache_type: crate::CacheType::Lru,
+                max_size: 100,
+                ttl: None,
+            }),
+            ..Default::default()
+        };
+        let resolver = RpcResolver::new(&options).await.unwrap();
+        let ctx = EvaluationContext::default();
+
+        let _ = resolver.resolve_string_value("flag-a", &ctx).await.unwrap();
+        let cached = resolver.resolve_string_value("flag-a", &ctx).await.unwrap();
+        assert_eq!(cached.reason, Some(EvaluationReason::Cached));
+
+        // The deadline purges the cache, then the new stream activates caching again.
+        let epoch_open = resolver.cache_state.lock().await.epoch;
+        let epoch_expired = wait_for_epoch_change(&resolver, epoch_open).await;
+        wait_for_epoch_change(&resolver, epoch_expired).await;
+        assert!(resolver.cache_state.lock().await.active);
+
+        let refetched = resolver.resolve_string_value("flag-a", &ctx).await.unwrap();
+        assert_ne!(refetched.reason, Some(EvaluationReason::Cached));
+        assert_eq!(h.string_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn test_rpc_event_stream_sends_keep_alive_pings() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let h = start_streaming_server("STATIC", true).await;
+
+        // Proxy that counts the bytes the client sends on the event stream connection, which is
+        // the second one the resolver opens.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sent);
+        let upstream = h.target.clone();
+        tokio::spawn(async move {
+            let mut connections = 0;
+            while let Ok((client, _)) = listener.accept().await {
+                connections += 1;
+                let is_event_stream = connections == 2;
+                let server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = client_read.read(&mut buf).await {
+                        if n == 0 || server_write.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        if is_event_stream {
+                            counter.fetch_add(n, Ordering::SeqCst);
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+                });
+            }
+        });
+
+        let options = FlagdOptions {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            deadline_ms: 500,
+            keep_alive_time_ms: 100,
+            cache_settings: Some(crate::CacheSettings::default()),
+            ..Default::default()
+        };
+        let resolver = RpcResolver::new(&options).await.unwrap();
+        assert!(resolver.cache_state.lock().await.active);
+
+        // The stream is idle now, so only keepalive pings add traffic.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let idle_start = sent.load(Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sent.load(Ordering::SeqCst) == idle_start {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no keepalive ping on the idle event stream connection");
     }
 
     #[test(tokio::test)]
