@@ -1800,9 +1800,19 @@ mod tests {
 
         // The deadline purges the cache, then the new stream activates caching again.
         let epoch_open = resolver.cache_state.lock().await.epoch;
-        let epoch_expired = wait_for_epoch_change(&resolver, epoch_open).await;
-        wait_for_epoch_change(&resolver, epoch_expired).await;
-        assert!(resolver.cache_state.lock().await.active);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                {
+                    let state = resolver.cache_state.lock().await;
+                    if state.active && state.epoch != epoch_open {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for the event stream to reconnect");
 
         let refetched = resolver.resolve_string_value("flag-a", &ctx).await.unwrap();
         assert_ne!(refetched.reason, Some(EvaluationReason::Cached));
