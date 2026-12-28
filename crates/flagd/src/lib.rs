@@ -228,7 +228,7 @@ use async_trait::async_trait;
 #[cfg(feature = "rpc")]
 use open_feature::EvaluationContextFieldValue;
 use open_feature::provider::{FeatureProvider, ProviderMetadata, ResolutionDetails};
-use open_feature::{EvaluationContext, EvaluationError, EvaluationReason, StructValue, Value};
+use open_feature::{EvaluationContext, EvaluationError, StructValue, Value};
 #[cfg(feature = "rest")]
 use resolver::rest::RestResolver;
 use tracing::debug;
@@ -239,6 +239,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use cache::{CacheService, CacheSettings, CacheType};
+use cache::{CachedResolution, should_cache};
 #[cfg(feature = "rpc")]
 pub use resolver::rpc::RpcResolver;
 
@@ -467,43 +468,6 @@ pub struct FlagdProvider {
     cache: Option<Arc<CacheService<CachedResolution>>>,
 }
 
-#[derive(Clone, Debug)]
-struct CachedResolution {
-    value: Value,
-    variant: Option<String>,
-    flag_metadata: Option<open_feature::FlagMetadata>,
-}
-
-impl CachedResolution {
-    fn from_resolution<T>(value: Value, result: &ResolutionDetails<T>) -> Self {
-        Self {
-            value,
-            variant: result.variant.clone(),
-            flag_metadata: result.flag_metadata.clone(),
-        }
-    }
-
-    fn into_resolution<T>(
-        self,
-        value_converter: impl Fn(Value) -> Option<T>,
-    ) -> Option<ResolutionDetails<T>> {
-        value_converter(self.value).map(|value| ResolutionDetails {
-            value,
-            variant: self.variant,
-            reason: Some(EvaluationReason::Cached),
-            flag_metadata: self.flag_metadata,
-        })
-    }
-}
-
-fn should_cache<T>(result: &ResolutionDetails<T>) -> bool {
-    match result.reason.as_ref() {
-        Some(EvaluationReason::Static) => true,
-        Some(EvaluationReason::Other(reason)) => reason.eq_ignore_ascii_case("STATIC"),
-        _ => false,
-    }
-}
-
 impl FlagdProvider {
     #[instrument(skip(options))]
     pub async fn new(options: FlagdOptions) -> Result<Self, FlagdError> {
@@ -548,12 +512,22 @@ impl FlagdProvider {
             }
         };
 
-        Ok(Self {
-            provider,
-            cache: options
+        // RPC, InProcess, and File resolvers manage their own caches with
+        // stream/storage invalidation; FlagdProvider caches only for REST.
+        #[cfg(feature = "rest")]
+        let cache = if options.resolver_type == ResolverType::Rest {
+            options
                 .cache_settings
-                .map(|settings| Arc::new(CacheService::new(settings))),
-        })
+                .map(CacheService::new)
+                .filter(CacheService::is_enabled)
+                .map(Arc::new)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "rest"))]
+        let cache = None;
+
+        Ok(Self { provider, cache })
     }
 }
 
@@ -634,33 +608,22 @@ impl FlagdProvider {
     async fn get_cached_value<T>(
         &self,
         flag_key: &str,
-        context: &EvaluationContext,
         value_converter: impl Fn(Value) -> Option<T>,
     ) -> Option<ResolutionDetails<T>> {
         if let Some(cache) = &self.cache
-            && let Some(cached_value) = cache.get(flag_key, context).await
+            && let Some(cached_value) = cache.get_by_key(flag_key).await
         {
             return cached_value.into_resolution(value_converter);
         }
         None
     }
 
-    async fn cache_value<T>(
-        &self,
-        flag_key: &str,
-        context: &EvaluationContext,
-        value: Value,
-        result: &ResolutionDetails<T>,
-    ) {
+    async fn cache_value<T>(&self, flag_key: &str, value: Value, result: &ResolutionDetails<T>) {
         if let Some(cache) = &self.cache
             && should_cache(result)
         {
             cache
-                .add(
-                    flag_key,
-                    context,
-                    CachedResolution::from_resolution(value, result),
-                )
+                .add_by_key(flag_key, CachedResolution::from_resolution(value, result))
                 .await;
         }
     }
@@ -678,7 +641,7 @@ impl FeatureProvider for FlagdProvider {
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<bool>, EvaluationError> {
         if let Some(result) = self
-            .get_cached_value(flag_key, context, |v| match v {
+            .get_cached_value(flag_key, |v| match v {
                 Value::Bool(b) => Some(b),
                 _ => None,
             })
@@ -688,7 +651,7 @@ impl FeatureProvider for FlagdProvider {
         }
 
         let result = self.provider.resolve_bool_value(flag_key, context).await?;
-        self.cache_value(flag_key, context, Value::Bool(result.value), &result)
+        self.cache_value(flag_key, Value::Bool(result.value), &result)
             .await;
 
         Ok(result)
@@ -700,7 +663,7 @@ impl FeatureProvider for FlagdProvider {
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<i64>, EvaluationError> {
         if let Some(result) = self
-            .get_cached_value(flag_key, context, |v| match v {
+            .get_cached_value(flag_key, |v| match v {
                 Value::Int(i) => Some(i),
                 _ => None,
             })
@@ -710,7 +673,7 @@ impl FeatureProvider for FlagdProvider {
         }
 
         let result = self.provider.resolve_int_value(flag_key, context).await?;
-        self.cache_value(flag_key, context, Value::Int(result.value), &result)
+        self.cache_value(flag_key, Value::Int(result.value), &result)
             .await;
 
         Ok(result)
@@ -722,7 +685,7 @@ impl FeatureProvider for FlagdProvider {
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<f64>, EvaluationError> {
         if let Some(result) = self
-            .get_cached_value(flag_key, context, |v| match v {
+            .get_cached_value(flag_key, |v| match v {
                 Value::Float(f) => Some(f),
                 _ => None,
             })
@@ -732,7 +695,7 @@ impl FeatureProvider for FlagdProvider {
         }
 
         let result = self.provider.resolve_float_value(flag_key, context).await?;
-        self.cache_value(flag_key, context, Value::Float(result.value), &result)
+        self.cache_value(flag_key, Value::Float(result.value), &result)
             .await;
 
         Ok(result)
@@ -744,7 +707,7 @@ impl FeatureProvider for FlagdProvider {
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<String>, EvaluationError> {
         if let Some(result) = self
-            .get_cached_value(flag_key, context, |v| match v {
+            .get_cached_value(flag_key, |v| match v {
                 Value::String(s) => Some(s),
                 _ => None,
             })
@@ -757,13 +720,8 @@ impl FeatureProvider for FlagdProvider {
             .provider
             .resolve_string_value(flag_key, context)
             .await?;
-        self.cache_value(
-            flag_key,
-            context,
-            Value::String(result.value.clone()),
-            &result,
-        )
-        .await;
+        self.cache_value(flag_key, Value::String(result.value.clone()), &result)
+            .await;
 
         Ok(result)
     }
@@ -774,7 +732,7 @@ impl FeatureProvider for FlagdProvider {
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<StructValue>, EvaluationError> {
         if let Some(result) = self
-            .get_cached_value(flag_key, context, |v| match v {
+            .get_cached_value(flag_key, |v| match v {
                 Value::Struct(s) => Some(s),
                 _ => None,
             })
@@ -787,13 +745,8 @@ impl FeatureProvider for FlagdProvider {
             .provider
             .resolve_struct_value(flag_key, context)
             .await?;
-        self.cache_value(
-            flag_key,
-            context,
-            Value::Struct(result.value.clone()),
-            &result,
-        )
-        .await;
+        self.cache_value(flag_key, Value::Struct(result.value.clone()), &result)
+            .await;
 
         Ok(result)
     }
@@ -802,6 +755,7 @@ impl FeatureProvider for FlagdProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_feature::EvaluationReason;
 
     #[test]
     fn cache_policy_only_allows_static_results() {

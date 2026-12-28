@@ -1,10 +1,10 @@
+use crate::cache::{CachedResolution, should_cache};
 use crate::error::FlagdError;
 use crate::resolver::in_process::storage::FileConnector;
 use crate::resolver::in_process::targeting::Operator;
 use crate::resolver::in_process::{FlagStore, StorageState, StorageStateChange};
 use crate::{CacheService, CacheSettings};
 use async_trait::async_trait;
-use flagd_evaluation_engine::model::value_converter::ValueConverter;
 use open_feature::provider::{FeatureProvider, ProviderMetadata, ResolutionDetails};
 use open_feature::{EvaluationContext, EvaluationError, EvaluationErrorCode, StructValue, Value};
 use std::sync::Arc;
@@ -13,12 +13,18 @@ use tracing::debug;
 
 use super::common::{enrich_context, evaluate_targeting, resolve_metadata};
 
+struct StateSync {
+    receiver: tokio::sync::mpsc::Receiver<StorageStateChange>,
+    epoch: u64,
+    pending_purge: bool,
+}
+
 pub struct FileResolver {
     store: Arc<FlagStore>,
     operator: Operator,
     metadata: ProviderMetadata,
-    cache: Option<Arc<CacheService<Value>>>,
-    state_receiver: Arc<Mutex<tokio::sync::mpsc::Receiver<StorageStateChange>>>,
+    cache: Option<Arc<CacheService<CachedResolution>>>,
+    state_sync: Arc<Mutex<StateSync>>,
 }
 impl FileResolver {
     pub async fn new(
@@ -46,38 +52,78 @@ impl FileResolver {
             ));
         }
 
-        let cache = cache_settings.map(|settings| Arc::new(CacheService::new(settings)));
+        let cache = cache_settings
+            .map(CacheService::new)
+            .filter(CacheService::is_enabled)
+            .map(Arc::new);
 
         Ok(Self {
             store,
             operator: Operator::new(),
             metadata: ProviderMetadata::new("flagd"),
             cache,
-            state_receiver: Arc::new(Mutex::new(state_receiver)),
+            state_sync: Arc::new(Mutex::new(StateSync {
+                receiver: state_receiver,
+                epoch: 0,
+                pending_purge: false,
+            })),
         })
     }
 
-    /// Check for flag updates and clear cache if needed (non-blocking)
-    async fn check_for_updates(&self) {
-        if self.cache.is_none() {
+    /// Drain pending storage updates, purge cache if anything changed, and return current epoch.
+    async fn check_for_updates(&self) -> u64 {
+        let mut state = self.state_sync.lock().await;
+
+        // Always drain state changes so FlagStore's bounded channel never backpressures,
+        // even when caching is disabled.
+        let mut changed = false;
+        while state.receiver.try_recv().is_ok() {
+            changed = true;
+        }
+
+        if changed {
+            state.epoch = state.epoch.wrapping_add(1);
+            if self.cache.is_some() {
+                state.pending_purge = true;
+            }
+        }
+
+        if state.pending_purge {
+            if let Some(cache) = &self.cache {
+                debug!("Flag store state changed, clearing cache");
+                cache.purge().await;
+            }
+            state.pending_purge = false;
+        }
+
+        state.epoch
+    }
+
+    async fn cache_if_fresh(&self, flag_key: &str, start_epoch: u64, cached: CachedResolution) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+
+        let mut state = self.state_sync.lock().await;
+        let mut changed = false;
+        while state.receiver.try_recv().is_ok() {
+            changed = true;
+        }
+
+        if changed {
+            state.epoch = state.epoch.wrapping_add(1);
+            state.pending_purge = true;
+        }
+
+        if state.pending_purge {
+            debug!("Flag store state changed during evaluation, clearing cache");
+            cache.purge().await;
+            state.pending_purge = false;
             return;
         }
 
-        let mut receiver = self.state_receiver.lock().await;
-
-        // Drain all pending state changes (non-blocking)
-        let mut should_clear = false;
-        while let Ok(state_change) = receiver.try_recv() {
-            if state_change.storage_state == StorageState::Ok {
-                should_clear = true;
-            }
-        }
-
-        if should_clear {
-            debug!("Flag store updated, clearing cache");
-            if let Some(cache) = &self.cache {
-                cache.purge().await;
-            }
+        if state.epoch == start_epoch {
+            let _ = cache.add_by_key(flag_key, cached).await;
         }
     }
 
@@ -86,19 +132,19 @@ impl FileResolver {
         flag_key: &str,
         context: &EvaluationContext,
         value_converter: impl Fn(&serde_json::Value) -> Option<T>,
+        from_cache_value: impl Fn(Value) -> Option<T>,
+        to_cache_value: impl Fn(&T) -> Value,
         type_name: &str,
     ) -> Result<ResolutionDetails<T>, EvaluationError> {
         // Check for flag updates and clear cache if needed
-        self.check_for_updates().await;
+        let start_epoch = self.check_for_updates().await;
 
         if let Some(cache) = &self.cache
-            && let Some(cached_value) = cache.get(flag_key, context).await
+            && let Some(cached) = cache.get_by_key(flag_key).await
+            && let Some(result) = cached.into_resolution(from_cache_value)
         {
             debug!("Cache hit for key: {}", flag_key);
-            let json_value = cached_value.to_serde_json();
-            if let Some(value) = value_converter(&json_value) {
-                return Ok(ResolutionDetails::new(value));
-            }
+            return Ok(result);
         }
 
         let query_result = self.store.get_flag(flag_key).await;
@@ -149,18 +195,19 @@ impl FileResolver {
                 .build()
         })?;
 
-        if let Some(cache) = &self.cache {
-            let _ = cache
-                .add(flag_key, context, Value::String(variant_value.to_string()))
-                .await;
-        }
-
-        Ok(ResolutionDetails {
+        let result = ResolutionDetails {
             value,
             variant: Some(variant),
             reason: Some(reason),
             flag_metadata,
-        })
+        };
+
+        if self.cache.is_some() && should_cache(&result) {
+            let cached = CachedResolution::from_resolution(to_cache_value(&result.value), &result);
+            self.cache_if_fresh(flag_key, start_epoch, cached).await;
+        }
+
+        Ok(result)
     }
 }
 
@@ -175,8 +222,18 @@ impl FeatureProvider for FileResolver {
         flag_key: &str,
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<bool>, EvaluationError> {
-        self.resolve_value(flag_key, context, |v| v.as_bool(), "boolean")
-            .await
+        self.resolve_value(
+            flag_key,
+            context,
+            |v| v.as_bool(),
+            |v| match v {
+                Value::Bool(b) => Some(b),
+                _ => None,
+            },
+            |v| Value::Bool(*v),
+            "boolean",
+        )
+        .await
     }
 
     async fn resolve_int_value(
@@ -184,8 +241,18 @@ impl FeatureProvider for FileResolver {
         flag_key: &str,
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<i64>, EvaluationError> {
-        self.resolve_value(flag_key, context, |v| v.as_i64(), "integer")
-            .await
+        self.resolve_value(
+            flag_key,
+            context,
+            |v| v.as_i64(),
+            |v| match v {
+                Value::Int(i) => Some(i),
+                _ => None,
+            },
+            |v| Value::Int(*v),
+            "integer",
+        )
+        .await
     }
 
     async fn resolve_float_value(
@@ -193,8 +260,18 @@ impl FeatureProvider for FileResolver {
         flag_key: &str,
         context: &EvaluationContext,
     ) -> Result<ResolutionDetails<f64>, EvaluationError> {
-        self.resolve_value(flag_key, context, |v| v.as_f64(), "float")
-            .await
+        self.resolve_value(
+            flag_key,
+            context,
+            |v| v.as_f64(),
+            |v| match v {
+                Value::Float(f) => Some(f),
+                _ => None,
+            },
+            |v| Value::Float(*v),
+            "float",
+        )
+        .await
     }
 
     async fn resolve_string_value(
@@ -206,6 +283,11 @@ impl FeatureProvider for FileResolver {
             flag_key,
             context,
             |v| v.as_str().map(String::from),
+            |v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            },
+            |v| Value::String(v.clone()),
             "string",
         )
         .await
@@ -242,6 +324,11 @@ impl FeatureProvider for FileResolver {
                     StructValue { fields }
                 })
             },
+            |v| match v {
+                Value::Struct(s) => Some(s),
+                _ => None,
+            },
+            |v| Value::Struct(v.clone()),
             "struct",
         )
         .await

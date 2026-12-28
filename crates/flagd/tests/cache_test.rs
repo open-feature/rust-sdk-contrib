@@ -55,7 +55,7 @@ async fn test_cache_ttl_and_config_change() {
         cache_settings: Some(CacheSettings {
             cache_type: CacheType::Lru,
             max_size: 100,
-            ttl: Some(Duration::from_secs(3)),
+            ttl: None,
         }),
         ..Default::default()
     })
@@ -64,11 +64,22 @@ async fn test_cache_ttl_and_config_change() {
 
     let context = EvaluationContext::default();
 
-    let initial_result = provider
-        .resolve_bool_value("bool-flag", &context)
-        .await
-        .unwrap();
-    assert_eq!(initial_result.value, true);
+    // Wait for a cache hit, so the disconnect below really tests invalidation
+    let cached_result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = provider
+                .resolve_bool_value("bool-flag", &context)
+                .await
+                .unwrap();
+            if result.reason == Some(EvaluationReason::Cached) {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the flag to be cached");
+    assert_eq!(cached_result.value, true);
 
     drop(flagd);
 
@@ -82,11 +93,21 @@ async fn test_cache_ttl_and_config_change() {
         .unwrap();
     let new_port = new_flagd.get_host_port_ipv4(FLAGD_PORT).await.unwrap();
 
-    let cached_result = provider
-        .resolve_bool_value("bool-flag", &context)
-        .await
-        .unwrap();
-    assert_eq!(cached_result.value, true);
+    // Stream disconnect invalidates cached entries per flagd provider specification
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if provider
+                .resolve_bool_value("bool-flag", &context)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for stream disconnect to invalidate cache");
 
     let provider = FlagdProvider::new(FlagdOptions {
         host: "localhost".to_string(),
@@ -346,11 +367,52 @@ async fn verify_cache_behavior(provider: &FlagdProvider) {
         Value::String("value".to_string())
     );
 
+    let other_context = EvaluationContext::default().with_targeting_key("other-user");
+
     let cached_bool = provider
-        .resolve_bool_value("bool-flag", &context)
+        .resolve_bool_value("bool-flag", &other_context)
         .await
         .unwrap();
-    assert_eq!(cached_bool.value, true);
+    assert!(cached_bool.value);
+    assert_eq!(cached_bool.reason, Some(EvaluationReason::Cached));
+    assert_eq!(cached_bool.variant, bool_result.variant);
+    assert_eq!(cached_bool.flag_metadata, bool_result.flag_metadata);
+
+    let cached_string = provider
+        .resolve_string_value("string-flag", &other_context)
+        .await
+        .unwrap();
+    assert_eq!(cached_string.value, "hello");
+    assert_eq!(cached_string.reason, Some(EvaluationReason::Cached));
+    assert_eq!(cached_string.variant, string_result.variant);
+    assert_eq!(cached_string.flag_metadata, string_result.flag_metadata);
+
+    let cached_int = provider
+        .resolve_int_value("int-flag", &other_context)
+        .await
+        .unwrap();
+    assert_eq!(cached_int.value, 42);
+    assert_eq!(cached_int.reason, Some(EvaluationReason::Cached));
+    assert_eq!(cached_int.variant, int_result.variant);
+    assert_eq!(cached_int.flag_metadata, int_result.flag_metadata);
+
+    let cached_float = provider
+        .resolve_float_value("float-flag", &other_context)
+        .await
+        .unwrap();
+    assert!((cached_float.value - float_result.value).abs() < f64::EPSILON);
+    assert_eq!(cached_float.reason, Some(EvaluationReason::Cached));
+    assert_eq!(cached_float.variant, float_result.variant);
+    assert_eq!(cached_float.flag_metadata, float_result.flag_metadata);
+
+    let cached_struct = provider
+        .resolve_struct_value("struct-flag", &other_context)
+        .await
+        .unwrap();
+    assert_eq!(cached_struct.value, struct_result.value);
+    assert_eq!(cached_struct.reason, Some(EvaluationReason::Cached));
+    assert_eq!(cached_struct.variant, struct_result.variant);
+    assert_eq!(cached_struct.flag_metadata, struct_result.flag_metadata);
 
     tokio::time::sleep(Duration::from_secs(4)).await;
 
@@ -358,7 +420,8 @@ async fn verify_cache_behavior(provider: &FlagdProvider) {
         .resolve_bool_value("bool-flag", &context)
         .await
         .unwrap();
-    assert_eq!(expired_bool.value, true);
+    assert!(expired_bool.value);
+    assert_ne!(expired_bool.reason, Some(EvaluationReason::Cached));
 }
 
 fn assert_targeting_match(reason: Option<&EvaluationReason>) {
