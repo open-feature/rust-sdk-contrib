@@ -6,18 +6,17 @@ use tracing::debug;
 
 pub struct SemVerOperator;
 
-/// Parses a version leniently: an optional `v`/`V` prefix and missing minor/patch parts
-/// (`1`, `1.0`) are accepted. Build metadata is dropped because it never affects precedence.
+/// Parses a version like flagd: an optional `v`/`V` prefix and missing minor/patch parts
+/// (`1`, `1.0`) are accepted, but a short version with a suffix (`1.0-rc`) is not.
+/// Build metadata is dropped because it never affects precedence.
 fn parse_version(input: &str) -> Option<Version> {
-    let s = input.trim();
-    let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
-    let (core, suffix) = s.split_at(s.find(['-', '+']).unwrap_or(s.len()));
-    let padded = match core.matches('.').count() {
-        0 => format!("{core}.0.0"),
-        1 => format!("{core}.0"),
-        _ => core.to_string(),
+    let s = input.strip_prefix(['v', 'V']).unwrap_or(input);
+    let padded = match s.matches('.').count() {
+        0 => format!("{s}.0.0"),
+        1 => format!("{s}.0"),
+        _ => s.to_string(),
     };
-    let mut version = Version::parse(&format!("{padded}{suffix}")).ok()?;
+    let mut version = Version::parse(&padded).ok()?;
     version.build = BuildMetadata::EMPTY;
     Some(version)
 }
@@ -139,5 +138,20 @@ mod tests {
         assert!(parse_version("1.2").unwrap() > parse_version("1.1.9").unwrap());
         assert!(parse_version("not-a-version").is_none());
         assert!(parse_version("").is_none());
+    }
+
+    #[test]
+    fn parse_version_rejects_what_flagd_rejects() {
+        for s in [
+            " 1.0.0",
+            "1.0.0 ",
+            "1-rc",
+            "1.0-rc",
+            "1.0-rc.1",
+            "1+build",
+            "1.0+build",
+        ] {
+            assert!(parse_version(s).is_none(), "{s:?}");
+        }
     }
 }
