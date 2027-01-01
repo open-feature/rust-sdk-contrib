@@ -32,6 +32,8 @@ impl FlagParser {
 
         let mut flag_map = HashMap::new();
         for (key, value) in flags {
+            // Deserializing compiles the targeting rule; a rule that fails to
+            // compile is kept as TargetingState::Invalid.
             let flag: FeatureFlag = serde_json::from_value(value.clone())?;
             flag_map.insert(key.clone(), flag);
         }

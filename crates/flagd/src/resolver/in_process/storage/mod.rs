@@ -282,18 +282,16 @@ mod tests {
     use serde_json::json;
 
     fn create_test_flag(state: &str, default_variant: &str) -> FeatureFlag {
-        FeatureFlag {
-            state: state.to_string(),
-            default_variant: default_variant.to_string(),
-            variants: {
-                let mut map = HashMap::new();
-                map.insert("on".to_string(), json!(true));
-                map.insert("off".to_string(), json!(false));
-                map
-            },
-            targeting: None,
-            metadata: HashMap::new(),
-        }
+        FeatureFlag::new(
+            state,
+            default_variant,
+            HashMap::from([
+                ("on".to_string(), json!(true)),
+                ("off".to_string(), json!(false)),
+            ]),
+            None,
+            HashMap::new(),
+        )
     }
 
     #[test]

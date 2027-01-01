@@ -24,7 +24,7 @@ members = [
 # Core evaluation
 # datalogic-rs 5.5.0+ needs rustc 1.98; resolver = "3" keeps the workspace lockfile below it for
 # MSRV 1.88 without capping the range downstream users see
-datalogic-rs = { version = ">=5.0.0, <5.10.0" }
+datalogic-rs = { version = ">=5.0.0, <5.11.0" }
 murmurhash3 = "0.0.5"
 semver = "1.0"
 

@@ -25,12 +25,12 @@
 //!     let mut headers = HeaderMap::new();
 //!     headers.insert("color", HeaderValue::from_static("yellow"));
 //!
-//!     let provider = OfrepProvider::new(OfrepOptions {
-//!         base_url: "http://localhost:8016".to_string(),
-//!         headers: headers.clone(),
-//!         connect_timeout: Duration::from_secs(4),
-//!         ..Default::default()
-//!     }).await.unwrap();
+//!     let provider = OfrepProvider::new(
+//!         OfrepOptions::default()
+//!             .with_base_url("http://localhost:8016")
+//!             .with_headers(headers.clone())
+//!             .with_connect_timeout(Duration::from_secs(4)),
+//!     ).await.unwrap();
 //!
 //!     let context = EvaluationContext::default()
 //!                     .with_targeting_key("user-123")
@@ -49,6 +49,18 @@
 //! | base_url                                | string                            | http://localhost:8016               |
 //! | headers                                 | HeaderMap                         | Empty Map                           |
 //! | connect_timeout                         | Duration                          | 10 seconds                          |
+//! | timeout                                 | Duration                          | 10 seconds                          |
+//!
+//! ### Environment variables
+//! `OfrepOptions::default()` reads these variables, and options set in code take precedence:
+//!
+//! | Variable          | Option     | Notes                                                                 |
+//! |-------------------|------------|-----------------------------------------------------------------------|
+//! | OFREP_ENDPOINT    | base_url   |                                                                       |
+//! | OFREP_HEADERS     | headers    | `key=value` pairs separated by commas, URL-decoded before splitting   |
+//! | OFREP_TIMEOUT_MS  | timeout    | milliseconds                                                          |
+//!
+//! Malformed header entries and an invalid timeout are logged and skipped.
 //!
 //! ### Code defaults
 //! An OFREP server can answer with an evaluation that has no `value`, deferring to the default
@@ -65,39 +77,160 @@ mod resolver;
 use error::OfrepError;
 use open_feature::provider::{FeatureProvider, ProviderMetadata, ResolutionDetails};
 use open_feature::{EvaluationContext, EvaluationError, StructValue};
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use resolver::Resolver;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::debug;
 use tracing::instrument;
+use tracing::{debug, warn};
 use url::Url;
 
 use async_trait::async_trait;
 
 const DEFAULT_BASE_URL: &str = "http://localhost:8016";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const ENV_ENDPOINT: &str = "OFREP_ENDPOINT";
+const ENV_HEADERS: &str = "OFREP_HEADERS";
+const ENV_TIMEOUT_MS: &str = "OFREP_TIMEOUT_MS";
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OfrepOptions {
     pub base_url: String,
     pub headers: HeaderMap,
     pub connect_timeout: Duration,
+    /// Total time allowed for one request, from sending it to reading the whole response.
+    pub timeout: Duration,
     /// Path to a PEM-encoded CA certificate file for TLS connections.
     /// If provided along with https scheme, the certificate is loaded and used as the trusted CA.
     pub cert_path: Option<String>,
 }
 
 impl Default for OfrepOptions {
+    /// Built-in defaults, overridden by `OFREP_ENDPOINT`, `OFREP_HEADERS` and
+    /// `OFREP_TIMEOUT_MS` when they are set.
     fn default() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+}
+
+impl OfrepOptions {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         OfrepOptions {
-            base_url: DEFAULT_BASE_URL.to_string(),
-            headers: HeaderMap::new(),
+            base_url: lookup(ENV_ENDPOINT)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+            headers: lookup(ENV_HEADERS)
+                .map(|v| parse_env_headers(&v))
+                .unwrap_or_default(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            timeout: lookup(ENV_TIMEOUT_MS)
+                .and_then(|v| parse_env_timeout(&v))
+                .unwrap_or(DEFAULT_TIMEOUT),
             cert_path: None,
         }
     }
+
+    /// Sets the base URL of the OFREP service.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// Sets the headers sent with every request.
+    pub fn with_headers(mut self, headers: HeaderMap) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Sets the connection-phase timeout.
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+
+    /// Sets the total time allowed for one request, from sending it to reading the whole response.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sets the path to a PEM-encoded CA certificate file for TLS connections.
+    pub fn with_cert_path(mut self, cert_path: Option<String>) -> Self {
+        self.cert_path = cert_path;
+        self
+    }
+}
+
+fn parse_env_timeout(raw: &str) -> Option<Duration> {
+    match raw.trim().parse::<u64>() {
+        Ok(0) => {
+            // reqwest treats a zero timeout as an immediate deadline, which fails every request.
+            warn!(
+                "Ignoring zero {}: a timeout must be positive",
+                ENV_TIMEOUT_MS
+            );
+            None
+        }
+        Ok(ms) => Some(Duration::from_millis(ms)),
+        Err(_) => {
+            warn!("Ignoring invalid {}: '{}'", ENV_TIMEOUT_MS, raw);
+            None
+        }
+    }
+}
+
+/// Decodes `%XX` sequences. A `%` that is not followed by two hex digits is kept as it is.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+            && let Some(byte) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses `OFREP_HEADERS`: URL-decode the whole value, split on commas, then split each entry on
+/// its first `=`. Malformed entries are logged by position only, since values can be credentials,
+/// and skipped. Parsed values are marked sensitive so they stay out of debug output.
+fn parse_env_headers(raw: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (index, entry) in percent_decode(raw).split(',').enumerate() {
+        if entry.trim().is_empty() {
+            continue;
+        }
+        let parsed = entry.split_once('=').and_then(|(name, value)| {
+            let name = HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
+            let mut value = HeaderValue::from_str(value.trim()).ok()?;
+            value.set_sensitive(true);
+            Some((name, value))
+        });
+        match parsed {
+            Some((name, value)) => {
+                headers.append(name, value);
+            }
+            None => warn!("Ignoring malformed entry {} in {}", index + 1, ENV_HEADERS),
+        }
+    }
+    headers
 }
 
 pub struct OfrepProvider {
@@ -229,5 +362,90 @@ mod tests {
                     .to_string()
             )
         );
+    }
+
+    fn lookup_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn test_options_without_env_use_built_in_defaults() {
+        let options = OfrepOptions::from_lookup(lookup_from(&[]));
+
+        assert_eq!(options.base_url, "http://localhost:8016");
+        assert!(options.headers.is_empty());
+        assert_eq!(options.timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_options_read_env_variables() {
+        let options = OfrepOptions::from_lookup(lookup_from(&[
+            ("OFREP_ENDPOINT", "https://flags.example.com"),
+            ("OFREP_HEADERS", "authorization=Bearer%20abc, x-team = blue"),
+            ("OFREP_TIMEOUT_MS", "2500"),
+        ]));
+
+        assert_eq!(options.base_url, "https://flags.example.com");
+        assert_eq!(options.headers["authorization"], "Bearer abc");
+        assert_eq!(options.headers["x-team"], "blue");
+        assert_eq!(options.timeout, Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn test_env_headers_are_decoded_before_splitting() {
+        // The ADR says to URL-decode the whole value first, so the encoded comma in `a` is a
+        // separator and the value yields three headers. The encoded `=` in `c` only counts as
+        // the first `=` of its entry once decoded, so `c` gets the value `x=y`.
+        let headers = parse_env_headers("a=1%2C b=2,c=x%3Dy");
+
+        assert_eq!(headers.len(), 3);
+        assert_eq!(headers["a"], "1");
+        assert_eq!(headers["b"], "2");
+        assert_eq!(headers["c"], "x=y");
+    }
+
+    #[test]
+    fn test_env_headers_skip_malformed_entries() {
+        let headers = parse_env_headers("novalue,=empty,bad name=1,,ok=yes");
+
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers["ok"], "yes");
+    }
+
+    #[test]
+    fn test_invalid_env_timeout_falls_back_to_default() {
+        let options = OfrepOptions::from_lookup(lookup_from(&[("OFREP_TIMEOUT_MS", "soon")]));
+
+        assert_eq!(options.timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_code_options_take_precedence_over_env() {
+        let options = OfrepOptions {
+            base_url: "http://localhost:9999".to_string(),
+            ..OfrepOptions::from_lookup(lookup_from(&[("OFREP_ENDPOINT", "http://env:1")]))
+        };
+
+        assert_eq!(options.base_url, "http://localhost:9999");
+    }
+
+    #[test]
+    fn test_percent_decode_needs_two_hex_digits() {
+        assert_eq!(percent_decode("a%+Ab"), "a%+Ab");
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("a%41"), "aA");
+    }
+
+    #[test]
+    fn test_env_header_values_are_sensitive_and_not_logged_in_debug() {
+        let headers = parse_env_headers("authorization=Bearer%20secret");
+
+        assert!(headers["authorization"].is_sensitive());
+        assert!(!format!("{headers:?}").contains("secret"));
     }
 }

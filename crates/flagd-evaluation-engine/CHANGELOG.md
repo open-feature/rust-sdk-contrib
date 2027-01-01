@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/open-feature/rust-sdk-contrib/compare/flagd-evaluation-engine-v0.1.0...flagd-evaluation-engine-v0.2.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **flagd-evaluation-engine:** compile targeting upfront, add JSON context input ([#202](https://github.com/open-feature/rust-sdk-contrib/issues/202))
+
+### ✨ New Features
+
+* **flagd-evaluation-engine:** compile targeting upfront, add JSON context input ([#202](https://github.com/open-feature/rust-sdk-contrib/issues/202)) ([07d1e83](https://github.com/open-feature/rust-sdk-contrib/commit/07d1e83faaa1d6d067c5be7db1c5568de1bb37fe))
+
 ## [0.1.0](https://github.com/open-feature/rust-sdk-contrib/compare/flagd-evaluation-engine-v0.0.4...flagd-evaluation-engine-v0.1.0) (2026-10-15)
 
 

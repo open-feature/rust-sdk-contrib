@@ -131,3 +131,18 @@ jobs:
           else
             cargo clippy --workspace -- -D warnings
           fi
+
+  flagd-ofrep-check:
+    uses: ./.github/workflows/flagd-ofrep-check.yml
+    secrets: inherit
+
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs: [build, msrv, lint, flagd-ofrep-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: open-feature/.github/actions/ci-gate@ce08d12fe76df42671d9fe1c4ef973c6f9ca71ec # main
+        with:
+          needs-json: ${{ toJSON(needs) }}

@@ -9,6 +9,8 @@ pub enum FlagdEvaluationError {
     Config(String),
     #[error("Parse error: {0}")]
     Parse(String),
+    #[error("Targeting error: {0}")]
+    Targeting(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
