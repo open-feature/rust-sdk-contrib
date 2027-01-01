@@ -348,7 +348,9 @@ impl CustomOperator for StartsWithOperator {
         _context: &mut EvalContext<'_, 'a>,
         arena: &'a Bump,
     ) -> datalogic_rs::Result<&'a DataValue<'a>> {
-        Ok(arena.bool(string_op(args, |text, pattern| text.starts_with(pattern))))
+        Ok(string_op(args, arena, |text, pattern| {
+            text.starts_with(pattern)
+        }))
     }
 }
 
@@ -359,18 +361,24 @@ impl CustomOperator for EndsWithOperator {
         _context: &mut EvalContext<'_, 'a>,
         arena: &'a Bump,
     ) -> datalogic_rs::Result<&'a DataValue<'a>> {
-        Ok(arena.bool(string_op(args, |text, pattern| text.ends_with(pattern))))
+        Ok(string_op(args, arena, |text, pattern| {
+            text.ends_with(pattern)
+        }))
     }
 }
 
-fn string_op(args: &[&DataValue<'_>], op: impl Fn(&str, &str) -> bool) -> bool {
-    let [text, pattern, ..] = args else {
-        return false;
-    };
-
-    match (text.as_str(), pattern.as_str()) {
-        (Some(text), Some(pattern)) => op(text, pattern),
-        _ => false,
+/// Returns null (not false) for non-string inputs or a wrong argument count, per the flagd spec.
+fn string_op<'a>(
+    args: &[&'a DataValue<'a>],
+    arena: &'a Bump,
+    op: impl Fn(&str, &str) -> bool,
+) -> &'a DataValue<'a> {
+    match args {
+        [text, pattern] => match (text.as_str(), pattern.as_str()) {
+            (Some(text), Some(pattern)) => arena.bool(op(text, pattern)),
+            _ => arena.null(),
+        },
+        _ => arena.null(),
     }
 }
 
@@ -572,6 +580,19 @@ mod tests {
 
         let result = operator.apply("test-flag", starts_with_rule, &ctx).unwrap();
         assert_eq!(result, Some("internal".to_string()));
+    }
+
+    #[test]
+    fn test_string_operators_with_extra_argument_return_null() {
+        let operator = Operator::new();
+        let ctx = EvaluationContext::default();
+
+        for rule in [
+            r#"{"starts_with": ["abc", "a", "x"]}"#,
+            r#"{"ends_with": ["abc", "c", "x"]}"#,
+        ] {
+            assert_eq!(operator.apply("test-flag", rule, &ctx).unwrap(), None);
+        }
     }
 
     #[test]
